@@ -2,19 +2,17 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::epaint::{CubicBezierShape, PathStroke};
 use eframe::egui::text::CCursor;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Event, Frame, Id, Key, Layout, Margin,
-    Painter, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind,
-    TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Painter, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+    Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::model::{Diagram, NODE_MIN_HEIGHT, NODE_WIDTH, Node, NodeId};
 use crate::theme::{
-    self, ACCENT, ACCENT_DARK, ACCENT_TINT, BORDER, BORDER_STRONG, CANVAS_BG, CHIP_BG, DANGER,
-    DANGER_DARK, DOT, EDGE, EDGE_ACTIVE, FAINT, HAIRLINE, INK, INK_SOFT, MUTED, PANEL_BG, SURFACE,
-    SURFACE_HOVER, TOPBAR_BG,
+    self, ACCENT, ACCENT_TINT, BORDER, CANVAS_BG, EDGE, EDGE_ACTIVE, FAINT, GRID_MAJOR, GRID_MINOR,
+    INK, INK_SOFT, MUTED, PANEL_BG, SURFACE, TOPBAR_BG, TOPBAR_KEY_BG, TOPBAR_LINE, TOPBAR_MUTED,
 };
 
 // ---------------------------------------------------------------------------
@@ -22,7 +20,7 @@ use crate::theme::{
 // ---------------------------------------------------------------------------
 
 const TOPBAR_HEIGHT: f32 = 64.0;
-const DOC_PANEL_WIDTH: f32 = 364.0;
+const DOC_PANEL_WIDTH: f32 = 360.0;
 
 const NODE_PAD_X: f32 = 20.0;
 const NODE_PAD_TOP: f32 = 21.0;
@@ -30,14 +28,13 @@ const NODE_PAD_BOTTOM: f32 = 21.0;
 const NODE_NOTE_RESERVE: f32 = 17.0;
 const CONTENT_FONT_SIZE: f32 = 16.0;
 const CONTENT_LINE_HEIGHT: f32 = 24.0;
-const NODE_CORNER_RADIUS: u8 = 16;
 
-const GRID_SPACING: f32 = 26.0;
+const GRID_SPACING: f32 = 32.0;
 const PORT_HIT_RADIUS: f32 = 12.0;
 
 const ACTION_SIZE: f32 = 34.0;
-const ACTION_GAP: f32 = 8.0;
-const ACTION_GAP_ABOVE: f32 = 12.0;
+const ACTION_GAP: f32 = 6.0;
+const ACTION_GAP_ABOVE: f32 = 10.0;
 
 const DRAG_THRESHOLD: f32 = 4.0;
 const NODE_TOP_CLEARANCE: f32 = 56.0;
@@ -46,7 +43,7 @@ const DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 const MIN_ZOOM: f32 = 0.45;
 const MAX_ZOOM: f32 = 2.0;
 
-const DOC_INK: Color32 = Color32::from_rgb(0x33, 0x31, 0x2C);
+const DOC_INK: Color32 = INK;
 
 // ---------------------------------------------------------------------------
 // App state
@@ -194,41 +191,38 @@ impl TrackApp {
         let painter = ui.painter_at(rect);
 
         painter.rect_filled(rect, CornerRadius::ZERO, TOPBAR_BG);
-        painter.line_segment(
-            [
-                pos2(rect.left(), rect.bottom() - 0.5),
-                pos2(rect.right(), rect.bottom() - 0.5),
-            ],
-            Stroke::new(1.0, BORDER),
-        );
 
         let center_y = rect.center().y;
         let logo_rect =
             Rect::from_min_size(pos2(rect.left() + 24.0, center_y - 17.0), vec2(34.0, 34.0));
         theme::paint_logo(&painter, logo_rect);
 
-        let brand_rect = painter.text(
-            pos2(logo_rect.right() + 11.0, center_y - 0.5),
-            Align2::LEFT_CENTER,
-            "Track",
-            theme::font_semibold(20.0),
-            INK,
+        let brand_rect = theme::paint_left_center(
+            &painter,
+            logo_rect.right() + 12.0,
+            center_y,
+            "TRACK",
+            theme::font_mono_bold(18.0),
+            Color32::WHITE,
+            1.6,
         );
 
-        let divider_x = brand_rect.right() + 17.0;
+        let divider_x = brand_rect.right() + 18.0;
         painter.line_segment(
             [
                 pos2(divider_x, center_y - 11.0),
                 pos2(divider_x, center_y + 11.0),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, TOPBAR_LINE),
         );
-        painter.text(
-            pos2(divider_x + 16.0, center_y),
-            Align2::LEFT_CENTER,
-            "Untitled board",
-            theme::font_regular(13.5),
-            MUTED,
+        theme::paint_left_center(
+            &painter,
+            divider_x + 16.0,
+            center_y,
+            "UNTITLED BOARD",
+            theme::font_mono(11.2),
+            TOPBAR_MUTED,
+            0.9,
         );
 
         self.paint_top_hints(ui, &painter, rect);
@@ -237,22 +231,31 @@ impl TrackApp {
     fn paint_top_hints(&self, ui: &Ui, painter: &Painter, rect: Rect) {
         let ctx = ui.ctx();
         let hints = [
-            ("Double-click", "add box"),
-            ("Drag", "select"),
-            ("Scroll", "pan"),
+            ("DOUBLE-CLICK", "ADD NODE"),
+            ("DRAG", "SELECT"),
+            ("SCROLL", "PAN"),
         ];
-        let key_font = theme::font_semibold(11.0);
-        let label_font = theme::font_regular(12.2);
+        let key_font = theme::font_mono_medium(9.8);
+        let label_font = theme::font_mono(9.8);
+        let key_tracking = 0.5;
+        let label_tracking = 0.5;
         let key_h = 22.0;
-        let key_pad = 8.0;
+        let key_pad = 7.0;
         let gap_key_label = 7.0;
-        let gap_items = 22.0;
+        let gap_items = 20.0;
 
         let mut key_widths = Vec::with_capacity(hints.len());
         let mut label_widths = Vec::with_capacity(hints.len());
         for (key, label) in hints {
-            key_widths.push(theme::measure_text(ctx, key, key_font.clone(), 0.0) + key_pad * 2.0);
-            label_widths.push(theme::measure_text(ctx, label, label_font.clone(), 0.0));
+            key_widths.push(
+                theme::measure_text(ctx, key, key_font.clone(), key_tracking) + key_pad * 2.0,
+            );
+            label_widths.push(theme::measure_text(
+                ctx,
+                label,
+                label_font.clone(),
+                label_tracking,
+            ));
         }
 
         let total: f32 = key_widths
@@ -262,32 +265,35 @@ impl TrackApp {
             .sum::<f32>()
             + gap_items * (hints.len() as f32 - 1.0);
 
-        let mut x = rect.right() - 26.0 - total;
+        let mut x = rect.right() - 24.0 - total;
         let center_y = rect.center().y;
         for (i, (key, label)) in hints.iter().enumerate() {
             let key_rect =
                 Rect::from_min_size(pos2(x, center_y - key_h * 0.5), vec2(key_widths[i], key_h));
             painter.rect(
                 key_rect,
-                CornerRadius::same(6),
-                CHIP_BG,
-                Stroke::new(1.0, BORDER),
+                CornerRadius::ZERO,
+                TOPBAR_KEY_BG,
+                Stroke::new(1.0, TOPBAR_LINE),
                 StrokeKind::Inside,
             );
-            painter.text(
+            theme::paint_centered(
+                painter,
                 key_rect.center(),
-                Align2::CENTER_CENTER,
-                *key,
+                key,
                 key_font.clone(),
-                INK_SOFT,
+                Color32::WHITE,
+                key_tracking,
             );
             x += key_widths[i] + gap_key_label;
-            painter.text(
-                pos2(x, center_y),
-                Align2::LEFT_CENTER,
-                *label,
+            theme::paint_left_center(
+                painter,
+                x,
+                center_y,
+                label,
                 label_font.clone(),
-                MUTED,
+                TOPBAR_MUTED,
+                label_tracking,
             );
             x += label_widths[i] + gap_items;
         }
@@ -324,31 +330,50 @@ impl TrackApp {
         painter.rect_filled(rect, CornerRadius::ZERO, PANEL_BG);
         painter.line_segment(
             [
-                pos2(rect.left() + 0.5, rect.top()),
-                pos2(rect.left() + 0.5, rect.bottom()),
+                pos2(rect.left(), rect.top()),
+                pos2(rect.left(), rect.bottom()),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, INK),
         );
 
-        let left = rect.left() + 26.0;
-        let content_width = rect.width() - 52.0;
+        let left = rect.left() + 24.0;
+        let content_width = rect.width() - 48.0;
 
         // Header
         let header_cy = rect.top() + 38.0;
-        painter.circle_filled(pos2(left + 3.5, header_cy), 3.6, ACCENT);
-        theme::paint_label(
+        painter.rect_filled(
+            Rect::from_min_size(pos2(left, header_cy - 4.0), vec2(8.0, 8.0)),
+            CornerRadius::ZERO,
+            ACCENT,
+        );
+        let doc_label = theme::paint_left_center(
             &painter,
-            pos2(left + 16.0, header_cy - 7.2),
+            left + 17.0,
+            header_cy,
             "DOCUMENT",
-            theme::font_semibold(11.0),
-            INK_SOFT,
-            1.45,
+            theme::font_mono_bold(10.5),
+            INK,
+            1.4,
+        );
+        painter.line_segment(
+            [
+                pos2(doc_label.right() + 9.0, header_cy - 6.0),
+                pos2(doc_label.right() + 9.0, header_cy + 6.0),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+        theme::paint_left_center(
+            &painter,
+            doc_label.right() + 17.0,
+            header_cy,
+            &format!("N{node_id:02}"),
+            theme::font_mono_medium(10.5),
+            MUTED,
+            0.8,
         );
 
-        let close_rect = Rect::from_center_size(
-            pos2(rect.right() - 24.0 - 16.0, header_cy),
-            vec2(32.0, 32.0),
-        );
+        let close_rect =
+            Rect::from_center_size(pos2(rect.right() - 40.0, header_cy), vec2(30.0, 30.0));
         let close_resp = ui
             .interact(
                 close_rect,
@@ -356,29 +381,35 @@ impl TrackApp {
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        if close_resp.hovered() {
-            painter.rect_filled(close_rect, CornerRadius::same(9), CHIP_BG);
-        }
+        let close_hovered = close_resp.hovered();
+        painter.rect(
+            close_rect,
+            CornerRadius::ZERO,
+            if close_hovered { INK } else { SURFACE },
+            Stroke::new(1.5, INK),
+            StrokeKind::Inside,
+        );
         theme::paint_x_icon(
             &painter,
             close_rect.center(),
-            13.0,
-            if close_resp.hovered() { INK } else { MUTED },
+            12.0,
+            if close_hovered { Color32::WHITE } else { INK },
         );
         let close_clicked = close_resp.clicked();
 
         let line_one = rect.top() + 68.0;
         painter.line_segment(
-            [pos2(left, line_one), pos2(rect.right() - 24.0, line_one)],
-            Stroke::new(1.0, HAIRLINE),
+            [pos2(rect.left(), line_one), pos2(rect.right(), line_one)],
+            Stroke::new(1.0, INK),
         );
 
         // "Notes for" + the box label
-        theme::paint_label(
+        theme::paint_left_center(
             &painter,
-            pos2(left, rect.top() + 86.0),
+            left,
+            rect.top() + 92.0,
             "NOTES FOR",
-            theme::font_semibold(10.5),
+            theme::font_mono_medium(9.8),
             MUTED,
             1.2,
         );
@@ -391,10 +422,10 @@ impl TrackApp {
         let title_color = if has_title { INK } else { FAINT };
         let title_galley = painter.layout_job(theme::text_job(
             title_text,
-            theme::font_semibold(19.0),
+            theme::font_semibold(20.5),
             title_color,
             content_width,
-            Some(26.0),
+            Some(27.0),
             -0.1,
             2,
         ));
@@ -403,19 +434,19 @@ impl TrackApp {
         let line_two = rect.top() + 170.0;
         painter.line_segment(
             [pos2(left, line_two), pos2(rect.right() - 24.0, line_two)],
-            Stroke::new(1.0, HAIRLINE),
+            Stroke::new(1.0, BORDER),
         );
 
         // Plain-text editor
         let editor_rect = Rect::from_min_max(
             pos2(left, rect.top() + 194.0),
-            pos2(rect.right() - 26.0, rect.bottom() - 62.0),
+            pos2(rect.right() - 24.0, rect.bottom() - 62.0),
         );
         let editor_width = editor_rect.width().max(80.0);
         let editor_min_height = editor_rect.height().max(80.0);
         let focus_pending = self.doc_focus_pending;
         let text_font = theme::font_regular(15.5);
-        let hint_font = theme::font_regular(15.5);
+        let hint_font = theme::font_mono(11.8);
         let mut word_count = 0usize;
 
         if let Some(node) = self.diagram.node_mut(node_id) {
@@ -439,11 +470,9 @@ impl TrackApp {
                                     .font(text_font.clone())
                                     .text_color(DOC_INK)
                                     .hint_text(
-                                        RichText::new(
-                                            "Write notes, details, or context for this box…",
-                                        )
-                                        .font(hint_font.clone())
-                                        .color(FAINT),
+                                        RichText::new("// write notes, details, or context...")
+                                            .font(hint_font.clone())
+                                            .color(FAINT),
                                     )
                                     .margin(Margin::ZERO)
                                     .lock_focus(true)
@@ -467,28 +496,29 @@ impl TrackApp {
                 pos2(left, footer_line),
                 pos2(rect.right() - 24.0, footer_line),
             ],
-            Stroke::new(1.0, HAIRLINE),
+            Stroke::new(1.0, BORDER),
         );
         let footer_cy = rect.bottom() - 25.0;
-        theme::paint_doc_icon(&painter, pos2(left + 6.5, footer_cy), 13.0, MUTED);
-        painter.text(
-            pos2(left + 19.0, footer_cy),
-            Align2::LEFT_CENTER,
-            "Plain text",
-            theme::font_medium(11.8),
-            MUTED,
+        painter.rect_filled(
+            Rect::from_center_size(pos2(left + 2.5, footer_cy), vec2(5.0, 5.0)),
+            CornerRadius::ZERO,
+            ACCENT,
         );
-        let words = if word_count == 1 {
-            "1 word".to_owned()
-        } else {
-            format!("{word_count} words")
-        };
+        theme::paint_left_center(
+            &painter,
+            left + 13.0,
+            footer_cy,
+            "PLAINTEXT",
+            theme::font_mono_medium(9.8),
+            MUTED,
+            1.0,
+        );
         painter.text(
             pos2(rect.right() - 24.0, footer_cy),
             Align2::RIGHT_CENTER,
-            words,
-            theme::font_regular(11.8),
-            MUTED,
+            format!("WORDS {word_count:03}"),
+            theme::font_mono_medium(9.8),
+            INK_SOFT,
         );
 
         if close_clicked {
@@ -1235,9 +1265,9 @@ impl TrackApp {
             if rect.width() > 0.5 || rect.height() > 0.5 {
                 painter.rect(
                     rect,
-                    CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(0xED, 0x5A, 0x34, 18),
-                    Stroke::new(1.3, ACCENT),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x00, 14),
+                    Stroke::new(1.5, ACCENT),
                     StrokeKind::Inside,
                 );
             }
@@ -1328,7 +1358,7 @@ impl TrackApp {
 
     fn paint_edges(&self, painter: &Painter, canvas: Rect) {
         let zoom = self.view.zoom;
-        let curve_scale = zoom.clamp(0.68, 1.3);
+        let arrow_scale = zoom.clamp(0.72, 1.25);
 
         for edge in &self.diagram.edges {
             let (Some(from), Some(to)) = (self.diagram.node(edge.from), self.diagram.node(edge.to))
@@ -1337,24 +1367,24 @@ impl TrackApp {
             };
             let from_rect = self.node_screen_rect(canvas, from);
             let to_rect = self.node_screen_rect(canvas, to);
-            let curve = edge_curve(from_rect, to_rect, zoom);
-            if !curve.bounds().expand(24.0).intersects(canvas) {
+            let path = edge_path(from_rect, to_rect);
+            if !path.bounds().expand(24.0).intersects(canvas) {
                 continue;
             }
 
             let active = self.selection.contains(&edge.from) || self.selection.contains(&edge.to);
             let color = if active { EDGE_ACTIVE } else { EDGE };
             let width = if active {
-                (2.25 * zoom.sqrt()).clamp(1.75, 2.6)
+                (2.05 * zoom.sqrt()).clamp(1.6, 2.35)
             } else {
-                (1.9 * zoom.sqrt()).clamp(1.35, 2.15)
+                (1.55 * zoom.sqrt()).clamp(1.25, 1.85)
             };
             let (arrow_len, arrow_half) = if active {
-                (11.0 * curve_scale, 5.0 * curve_scale)
+                (10.5 * arrow_scale, 4.8 * arrow_scale)
             } else {
-                (10.0 * curve_scale, 4.6 * curve_scale)
+                (9.4 * arrow_scale, 4.2 * arrow_scale)
             };
-            paint_curve(painter, curve, color, width, arrow_len, arrow_half);
+            paint_edge_path(painter, &path, color, width, arrow_len, arrow_half, false);
         }
     }
 
@@ -1384,63 +1414,41 @@ impl TrackApp {
 
             let selected = self.selection.contains(&id);
             let is_single = selected && single_selection;
-            let multi_selected = selected && !single_selection;
             let hovered = hovered_node == Some(id);
             let is_target = target_id == Some(id);
             let doc_open = self.doc_node == Some(id);
-            let corner = CornerRadius::same(NODE_CORNER_RADIUS);
 
-            // Soft drop shadow / selection glow
-            let shadow = if selected || is_target {
-                Shadow {
-                    offset: [0, 6],
-                    blur: 20,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0xED, 0x5A, 0x34, 40),
-                }
+            let fill = if is_target { ACCENT_TINT } else { SURFACE };
+            let border = if selected || is_target {
+                Stroke::new(2.0, ACCENT)
             } else if hovered {
-                Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0x22, 0x1C, 0x12, 30),
-                }
+                Stroke::new(2.0, INK)
             } else {
-                Shadow {
-                    offset: [0, 4],
-                    blur: 12,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0x22, 0x1C, 0x12, 22),
-                }
+                Stroke::new(1.5, INK)
             };
-            painter.add(shadow.as_shape(rect, corner));
+            painter.rect(rect, CornerRadius::ZERO, fill, border, StrokeKind::Inside);
 
-            if selected {
-                let ring = rect.expand(4.0);
-                painter.rect(
-                    ring,
-                    CornerRadius::same(NODE_CORNER_RADIUS + 4),
-                    Color32::from_rgba_unmultiplied(0xED, 0x5A, 0x34, 15),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xED, 0x5A, 0x34, 52)),
-                    StrokeKind::Inside,
-                );
+            // Technical corner brackets mark the primary selection / drop target.
+            if is_single || is_target {
+                paint_corner_brackets(painter, rect.expand(6.0), 9.0, 1.6, ACCENT);
             }
 
-            let fill = if is_target || multi_selected {
-                ACCENT_TINT
+            // Small monospaced index just above the top-left corner.
+            let index_color = if selected || is_target {
+                ACCENT
             } else if hovered {
-                SURFACE_HOVER
+                INK
             } else {
-                SURFACE
+                MUTED
             };
-            let border = if selected || is_target {
-                Stroke::new(1.8, ACCENT)
-            } else if hovered {
-                Stroke::new(1.1, BORDER_STRONG)
-            } else {
-                Stroke::new(1.0, BORDER)
-            };
-            painter.rect(rect, corner, fill, border, StrokeKind::Inside);
+            theme::paint_label(
+                painter,
+                pos2(rect.left(), rect.top() - 16.0),
+                &format!("N{id:02}"),
+                theme::font_mono_medium(9.2),
+                index_color,
+                0.8,
+            );
 
             let layout = layout_node_text(ctx, node, doc_open, zoom);
             let text_color = if layout.placeholder { FAINT } else { INK };
@@ -1470,13 +1478,13 @@ impl TrackApp {
                 let caret_x = text_origin.x + cursor_rect.min.x;
                 let caret_top = text_origin.y + cursor_rect.min.y + 3.0 * zoom;
                 let caret_bottom = text_origin.y + cursor_rect.max.y - 3.0 * zoom;
-                let caret_width = (1.8 * zoom.sqrt()).clamp(1.25, 2.2);
+                let caret_width = (1.9 * zoom.sqrt()).clamp(1.3, 2.3);
                 painter.rect_filled(
                     Rect::from_min_max(
                         pos2(caret_x, caret_top),
                         pos2(caret_x + caret_width, caret_bottom),
                     ),
-                    CornerRadius::same(1),
+                    CornerRadius::ZERO,
                     ACCENT,
                 );
             }
@@ -1497,21 +1505,29 @@ impl TrackApp {
         let source_rect = self.node_screen_rect(canvas, source_node);
         let zoom = self.view.zoom;
 
-        let curve = if let Some(target) = hover_target {
+        let (path, dashed) = if let Some(target) = hover_target {
             let Some(target_node) = self.diagram.node(target) else {
                 return;
             };
             let target_rect = self.node_screen_rect(canvas, target_node);
-            edge_curve(source_rect, target_rect, zoom)
+            (edge_path(source_rect, target_rect), false)
         } else {
-            match preview_curve(source_rect, cursor, zoom) {
-                Some(curve) => curve,
+            match preview_path(source_rect, cursor) {
+                Some(path) => (path, true),
                 None => return,
             }
         };
 
-        let scale = zoom.clamp(0.68, 1.3);
-        paint_curve(painter, curve, ACCENT, 2.3, 12.2 * scale, 5.3 * scale);
+        let scale = zoom.clamp(0.72, 1.25);
+        paint_edge_path(
+            painter,
+            &path,
+            ACCENT,
+            2.0,
+            10.6 * scale,
+            4.8 * scale,
+            dashed,
+        );
     }
 
     fn paint_ports(
@@ -1532,7 +1548,7 @@ impl TrackApp {
             let t = ctx.animate_bool_with_time(
                 Id::unique(("track_port_visibility", id)),
                 visible,
-                0.11,
+                0.10,
             );
             if t <= 0.015 {
                 continue;
@@ -1542,34 +1558,25 @@ impl TrackApp {
             let center = rect.right_center();
             let hot = active || hovered_port == Some(id);
             let ease = 1.0 - (1.0 - t).powi(3);
-            let radius = 7.4 * (0.55 + 0.45 * ease);
+            let radius = 7.5 * (0.6 + 0.4 * ease);
 
             if hot {
-                painter.circle_filled(
-                    center,
-                    13.0 * ease,
-                    Color32::from_rgba_unmultiplied(0xED, 0x5A, 0x34, (36.0 * ease) as u8),
-                );
+                painter.circle_stroke(center, radius + 4.2 * ease, Stroke::new(1.2, ACCENT));
             }
 
-            painter.circle_filled(
-                center + vec2(0.0, 1.4),
-                radius,
-                Color32::from_rgba_unmultiplied(0x2A, 0x20, 0x16, (26.0 * ease) as u8),
-            );
             painter.circle(
                 center,
                 radius,
-                if hot { ACCENT } else { SURFACE },
-                Stroke::new((2.0 * ease).max(1.2), ACCENT),
+                if hot { INK } else { ACCENT },
+                Stroke::new((1.6 * ease).max(1.0), INK),
             );
-            if ease > 0.4 {
+            if ease > 0.35 {
                 theme::paint_plus_icon(
                     painter,
                     center,
-                    6.8 * ease,
-                    if hot { SURFACE } else { ACCENT },
-                    1.75,
+                    6.6 * ease,
+                    if hot { ACCENT } else { Color32::WHITE },
+                    1.8,
                 );
             }
         }
@@ -1595,42 +1602,37 @@ impl TrackApp {
             let is_delete = kind == ActionKind::Delete;
 
             let (fill, border, icon_color) = if is_delete {
-                if pressed {
-                    (DANGER_DARK, DANGER_DARK, SURFACE)
-                } else if hovered {
-                    (DANGER, DANGER, SURFACE)
+                if hovered || pressed {
+                    (INK, INK, ACCENT)
                 } else {
-                    (SURFACE, BORDER, INK_SOFT)
+                    (SURFACE, INK, INK)
                 }
             } else if doc_active {
                 if hovered || pressed {
-                    (ACCENT_DARK, ACCENT_DARK, SURFACE)
+                    (INK, INK, ACCENT)
                 } else {
-                    (ACCENT, ACCENT, SURFACE)
+                    (ACCENT, INK, INK)
                 }
-            } else if pressed {
-                (Color32::from_rgb(0xEA, 0xE6, 0xDF), BORDER_STRONG, INK)
-            } else if hovered {
-                (Color32::from_rgb(0xF4, 0xF1, 0xEB), BORDER_STRONG, INK)
+            } else if hovered || pressed {
+                (INK, INK, Color32::WHITE)
             } else {
-                (SURFACE, BORDER, INK_SOFT)
+                (SURFACE, INK, INK)
             };
 
-            let shadow = Shadow {
-                offset: [0, 3],
-                blur: 9,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(0x24, 0x1B, 0x12, 32),
-            };
-            painter.add(shadow.as_shape(rect, CornerRadius::same(ACTION_SIZE as u8 / 2)));
-            painter.circle(center, ACTION_SIZE * 0.5, fill, Stroke::new(1.0, border));
+            painter.rect(
+                rect,
+                CornerRadius::ZERO,
+                fill,
+                Stroke::new(1.5, border),
+                StrokeKind::Inside,
+            );
 
             match kind {
                 ActionKind::Document => {
                     theme::paint_doc_icon(painter, center, 16.0, icon_color);
                 }
                 ActionKind::Delete => {
-                    theme::paint_x_icon(painter, center, 13.5, icon_color);
+                    theme::paint_x_icon(painter, center, 13.0, icon_color);
                 }
             }
         }
@@ -1638,17 +1640,14 @@ impl TrackApp {
 
     fn paint_context_hint(&self, painter: &Painter, canvas: Rect, doc_focused: bool) {
         let hint = if doc_focused {
-            Some("Writing in the document  ·  Click the canvas to get back to the boxes".to_owned())
+            Some("DOCUMENT FOCUS // CLICK THE CANVAS TO RETURN TO NODES".to_owned())
         } else if self.selection.len() > 1 {
             Some(format!(
-                "Drag any highlighted box to move all {}  ·  Delete removes them",
+                "MULTI-SELECT // {} NODES - DRAG TO MOVE, DEL TO REMOVE",
                 self.selection.len()
             ))
         } else if self.selection.len() == 1 {
-            Some(
-                "Type to edit  ·  Drag the box to move  ·  Drag the coral dot to connect"
-                    .to_owned(),
-            )
+            Some("EDIT // TYPE TO EDIT - DRAG TO MOVE - DRAG HANDLE TO CONNECT".to_owned())
         } else {
             None
         };
@@ -1657,48 +1656,49 @@ impl TrackApp {
             return;
         };
 
-        let font = theme::font_medium(12.2);
-        let galley = painter.layout_no_wrap(text, font, INK_SOFT);
-        let height = 36.0;
-        let pad_left = 13.0;
-        let icon_w = 14.0;
-        let icon_gap = 8.0;
-        let pad_right = 16.0;
-        let width = pad_left + icon_w + icon_gap + galley.size().x + pad_right;
-        let pill = Rect::from_min_size(
-            pos2(canvas.left() + 22.0, canvas.bottom() - 22.0 - height),
+        let font = theme::font_mono_medium(10.5);
+        let galley = painter.layout_job(theme::text_job(
+            &text,
+            font,
+            Color32::WHITE,
+            f32::INFINITY,
+            None,
+            0.4,
+            0,
+        ));
+        let height = 32.0;
+        let pad_left = 10.0;
+        let icon_size = 8.0;
+        let icon_gap = 9.0;
+        let pad_right = 12.0;
+        let width = pad_left + icon_size + icon_gap + galley.size().x + pad_right;
+        let bar = Rect::from_min_size(
+            pos2(canvas.left() + 20.0, canvas.bottom() - 20.0 - height),
             vec2(width, height),
         );
 
-        let shadow = Shadow {
-            offset: [0, 3],
-            blur: 12,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x22, 0x1A, 0x10, 24),
-        };
-        painter.add(shadow.as_shape(pill, CornerRadius::same(18)));
         painter.rect(
-            pill,
-            CornerRadius::same(18),
-            Color32::from_rgba_unmultiplied(0xFC, 0xFB, 0xF8, 248),
-            Stroke::new(1.0, BORDER),
+            bar,
+            CornerRadius::ZERO,
+            INK,
+            Stroke::new(1.0, INK),
             StrokeKind::Inside,
         );
-
-        let icon_center = pos2(pill.left() + pad_left + icon_w * 0.5, pill.center().y);
-        painter.circle_filled(
-            icon_center,
-            7.0,
-            Color32::from_rgba_unmultiplied(0xED, 0x5A, 0x34, 28),
+        painter.rect_filled(
+            Rect::from_min_size(
+                pos2(bar.left() + pad_left, bar.center().y - icon_size * 0.5),
+                vec2(icon_size, icon_size),
+            ),
+            CornerRadius::ZERO,
+            ACCENT,
         );
-        painter.circle_filled(icon_center, 3.8, ACCENT);
         painter.galley(
             pos2(
-                pill.left() + pad_left + icon_w + icon_gap,
-                pill.center().y - galley.size().y * 0.5,
+                bar.left() + pad_left + icon_size + icon_gap,
+                bar.center().y - galley.size().y * 0.5,
             ),
             galley,
-            INK_SOFT,
+            Color32::WHITE,
         );
     }
 
@@ -1706,38 +1706,39 @@ impl TrackApp {
         if (self.view.zoom - 1.0).abs() < 0.005 {
             return;
         }
-        let label = format!("{}%", (self.view.zoom * 100.0).round() as i32);
-        let galley = painter.layout_no_wrap(label, theme::font_medium(11.5), INK_SOFT);
-        let width = galley.size().x + 24.0;
-        let height = 30.0;
-        let pill = Rect::from_min_size(
+        let label = format!("ZOOM {}%", (self.view.zoom * 100.0).round() as i32);
+        let galley = painter.layout_job(theme::text_job(
+            &label,
+            theme::font_mono_medium(10.0),
+            Color32::WHITE,
+            f32::INFINITY,
+            None,
+            0.4,
+            0,
+        ));
+        let width = galley.size().x + 20.0;
+        let height = 28.0;
+        let bar = Rect::from_min_size(
             pos2(
-                canvas.right() - 22.0 - width,
-                canvas.bottom() - 22.0 - height,
+                canvas.right() - 20.0 - width,
+                canvas.bottom() - 20.0 - height,
             ),
             vec2(width, height),
         );
-        let shadow = Shadow {
-            offset: [0, 3],
-            blur: 10,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x22, 0x1A, 0x10, 22),
-        };
-        painter.add(shadow.as_shape(pill, CornerRadius::same(15)));
         painter.rect(
-            pill,
-            CornerRadius::same(15),
-            Color32::from_rgba_unmultiplied(0xFC, 0xFB, 0xF8, 244),
-            Stroke::new(1.0, BORDER),
+            bar,
+            CornerRadius::ZERO,
+            INK,
+            Stroke::new(1.0, INK),
             StrokeKind::Inside,
         );
         painter.galley(
             pos2(
-                pill.center().x - galley.size().x * 0.5,
-                pill.center().y - galley.size().y * 0.5,
+                bar.center().x - galley.size().x * 0.5,
+                bar.center().y - galley.size().y * 0.5,
             ),
             galley,
-            INK_SOFT,
+            Color32::WHITE,
         );
     }
 }
@@ -1876,121 +1877,176 @@ fn clamp_to_rect(pos: Pos2, rect: Rect) -> Pos2 {
 }
 
 // ---------------------------------------------------------------------------
-// Edge curves
+// Orthogonal wireframe edges
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct Curve {
-    points: [Pos2; 4],
+#[derive(Clone, Debug)]
+struct EdgePath {
+    points: Vec<Pos2>,
 }
 
-impl Curve {
+impl EdgePath {
     fn bounds(&self) -> Rect {
-        let mut bounds = Rect::from_min_max(self.points[0], self.points[0]);
-        for point in self.points.into_iter().skip(1) {
+        let Some(&first) = self.points.first() else {
+            return Rect::NOTHING;
+        };
+        let mut bounds = Rect::from_min_max(first, first);
+        for &point in self.points.iter().skip(1) {
             bounds = bounds.union(Rect::from_min_max(point, point));
         }
         bounds
     }
 
     fn end_dir(&self) -> Vec2 {
-        let mut dir = self.points[3] - self.points[2];
-        if dir.length_sq() < 1e-4 {
-            dir = self.points[3] - self.points[0];
+        if self.points.len() < 2 {
+            return vec2(1.0, 0.0);
         }
-        let len = dir.length();
-        if len < 1e-4 {
-            vec2(1.0, 0.0)
+        let tip = self.points[self.points.len() - 1];
+        for &previous in self.points[..self.points.len() - 1].iter().rev() {
+            let delta = tip - previous;
+            let length = delta.length();
+            if length > 1e-3 {
+                return delta / length;
+            }
+        }
+        vec2(1.0, 0.0)
+    }
+
+    fn trimmed_end(&self, amount: f32) -> Vec<Pos2> {
+        let mut points = self.points.clone();
+        if points.len() < 2 {
+            return points;
+        }
+        let last_index = points.len() - 1;
+        let tip = points[last_index];
+        let previous = points[last_index - 1];
+        let delta = tip - previous;
+        let length = delta.length();
+        if length > 1e-3 {
+            let dir = delta / length;
+            points[last_index] = tip - dir * amount.min(length * 0.82);
         } else {
-            dir / len
+            points.pop();
         }
+        points
     }
 }
 
-fn edge_curve(source: Rect, target: Rect, zoom: f32) -> Curve {
+/// Collapse duplicate and collinear points so every path is a clean run of
+/// horizontal and vertical segments.
+fn simplify_edge_path(points: Vec<Pos2>) -> EdgePath {
+    let mut deduped: Vec<Pos2> = Vec::with_capacity(points.len());
+    for point in points {
+        if deduped
+            .last()
+            .is_none_or(|last: &Pos2| last.distance(point) > 0.4)
+        {
+            deduped.push(point);
+        }
+    }
+
+    let mut simplified: Vec<Pos2> = Vec::with_capacity(deduped.len());
+    for point in deduped {
+        while simplified.len() >= 2 {
+            let a = simplified[simplified.len() - 2];
+            let b = simplified[simplified.len() - 1];
+            let same_x = (a.x - b.x).abs() < 0.01 && (b.x - point.x).abs() < 0.01;
+            let same_y = (a.y - b.y).abs() < 0.01 && (b.y - point.y).abs() < 0.01;
+            if same_x || same_y {
+                simplified.pop();
+            } else {
+                break;
+            }
+        }
+        simplified.push(point);
+    }
+
+    EdgePath { points: simplified }
+}
+
+fn edge_path(source: Rect, target: Rect) -> EdgePath {
     let source_center = source.center();
     let target_center = target.center();
     let dx = target_center.x - source_center.x;
     let dy = target_center.y - source_center.y;
 
-    let (start, start_dir, end, end_dir) = if dx.abs() >= dy.abs() * 0.85 {
-        if dx >= 0.0 {
+    if dx.abs() >= dy.abs() * 0.85 {
+        let (start, end) = if dx >= 0.0 {
             (
                 pos2(source.right(), source_center.y),
-                vec2(1.0, 0.0),
                 pos2(target.left(), target_center.y),
-                vec2(-1.0, 0.0),
             )
         } else {
             (
                 pos2(source.left(), source_center.y),
-                vec2(-1.0, 0.0),
                 pos2(target.right(), target_center.y),
-                vec2(1.0, 0.0),
             )
-        }
-    } else if dy >= 0.0 {
-        (
-            pos2(source_center.x, source.bottom()),
-            vec2(0.0, 1.0),
-            pos2(target_center.x, target.top()),
-            vec2(0.0, -1.0),
-        )
+        };
+        let mid_x = (start.x + end.x) * 0.5;
+        simplify_edge_path(vec![start, pos2(mid_x, start.y), pos2(mid_x, end.y), end])
     } else {
-        (
-            pos2(source_center.x, source.top()),
-            vec2(0.0, -1.0),
-            pos2(target_center.x, target.bottom()),
-            vec2(0.0, 1.0),
-        )
-    };
-
-    let distance = start.distance(end);
-    let bend = (distance * 0.45).clamp(38.0 * zoom, 130.0 * zoom);
-    Curve {
-        points: [start, start + start_dir * bend, end + end_dir * bend, end],
+        let (start, end) = if dy >= 0.0 {
+            (
+                pos2(source_center.x, source.bottom()),
+                pos2(target_center.x, target.top()),
+            )
+        } else {
+            (
+                pos2(source_center.x, source.top()),
+                pos2(target_center.x, target.bottom()),
+            )
+        };
+        let mid_y = (start.y + end.y) * 0.5;
+        simplify_edge_path(vec![start, pos2(start.x, mid_y), pos2(end.x, mid_y), end])
     }
 }
 
-fn preview_curve(source: Rect, cursor: Pos2, zoom: f32) -> Option<Curve> {
+fn preview_path(source: Rect, cursor: Pos2) -> Option<EdgePath> {
     let start = pos2(source.right(), source.center().y);
     let delta = cursor - start;
-    let distance = delta.length();
-    if distance < 6.0 {
+    if delta.length() < 8.0 {
         return None;
     }
-    let bend = (distance * 0.42).clamp(34.0 * zoom, 115.0 * zoom);
-    let control_one = start + vec2(bend, 0.0);
-    let control_two = if delta.x >= 0.0 {
-        cursor - vec2(bend, 0.0)
+
+    let path = if delta.x >= 0.0 && delta.x.abs() >= delta.y.abs() * 0.85 {
+        let mid_x = start.x + delta.x * 0.5;
+        vec![start, pos2(mid_x, start.y), pos2(mid_x, cursor.y), cursor]
     } else {
-        cursor + vec2(bend * 0.55, delta.y * 0.12)
+        let stub = 26.0;
+        vec![
+            start,
+            pos2(start.x + stub, start.y),
+            pos2(start.x + stub, cursor.y),
+            cursor,
+        ]
     };
-    Some(Curve {
-        points: [start, control_one, control_two, cursor],
-    })
+    Some(simplify_edge_path(path))
 }
 
-fn paint_curve(
+fn paint_edge_path(
     painter: &Painter,
-    curve: Curve,
+    path: &EdgePath,
     color: Color32,
     width: f32,
     arrow_len: f32,
     arrow_half: f32,
+    dashed: bool,
 ) {
-    let dir = curve.end_dir();
+    if path.points.len() < 2 {
+        return;
+    }
+    let dir = path.end_dir();
     let normal = vec2(-dir.y, dir.x);
-    let tip = curve.points[3];
+    let tip = path.points[path.points.len() - 1];
 
-    let mut line_points = curve.points;
-    line_points[3] = tip - dir * (arrow_len * 0.55);
-    painter.add(CubicBezierShape::from_points_stroke(
-        line_points,
-        false,
-        Color32::TRANSPARENT,
-        PathStroke::from(Stroke::new(width, color)),
-    ));
+    let stroke_points = path.trimmed_end(arrow_len * 0.72);
+    if dashed {
+        for segment in stroke_points.windows(2) {
+            paint_dashed_segment(painter, segment[0], segment[1], color, width);
+        }
+    } else if stroke_points.len() >= 2 {
+        painter.add(egui::Shape::line(stroke_points, Stroke::new(width, color)));
+    }
 
     let base = tip - dir * arrow_len;
     painter.add(egui::Shape::convex_polygon(
@@ -2000,121 +2056,170 @@ fn paint_curve(
     ));
 }
 
+fn paint_dashed_segment(painter: &Painter, from: Pos2, to: Pos2, color: Color32, width: f32) {
+    let delta = to - from;
+    let length = delta.length();
+    if length < 1e-3 {
+        return;
+    }
+    let dir = delta / length;
+    let dash = 6.0;
+    let gap = 4.5;
+    let mut cursor = 0.0;
+    while cursor < length {
+        let end = (cursor + dash).min(length);
+        painter.line_segment(
+            [from + dir * cursor, from + dir * end],
+            Stroke::new(width, color),
+        );
+        cursor += dash + gap;
+    }
+}
+
+/// L-shaped registration brackets at the four corners of `rect`.
+fn paint_corner_brackets(painter: &Painter, rect: Rect, length: f32, width: f32, color: Color32) {
+    let stroke = Stroke::new(width, color);
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top();
+    let b = rect.bottom();
+
+    for (corner, horizontal, vertical) in [
+        (pos2(l, t), pos2(l + length, t), pos2(l, t + length)),
+        (pos2(r, t), pos2(r - length, t), pos2(r, t + length)),
+        (pos2(l, b), pos2(l + length, b), pos2(l, b - length)),
+        (pos2(r, b), pos2(r - length, b), pos2(r, b - length)),
+    ] {
+        painter.line_segment([corner, horizontal], stroke);
+        painter.line_segment([corner, vertical], stroke);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Background, empty state, factory helpers
 // ---------------------------------------------------------------------------
 
 fn paint_grid(painter: &Painter, canvas: Rect, view: &View) {
     let mut spacing = GRID_SPACING * view.zoom;
-    while spacing < 17.0 {
+    while spacing < 20.0 {
         spacing *= 2.0;
     }
     let origin = canvas.min + view.pan;
-    let first_kx = ((canvas.left() - origin.x) / spacing).ceil();
-    let first_ky = ((canvas.top() - origin.y) / spacing).ceil();
-    let first_x = origin.x + first_kx * spacing;
-    let first_y = origin.y + first_ky * spacing;
+    let first_kx = ((canvas.left() - origin.x) / spacing).ceil() as i64;
+    let last_kx = ((canvas.right() - origin.x) / spacing).floor() as i64;
+    let first_ky = ((canvas.top() - origin.y) / spacing).ceil() as i64;
+    let last_ky = ((canvas.bottom() - origin.y) / spacing).floor() as i64;
 
-    let mut y = first_y;
-    while y <= canvas.bottom() + 0.5 {
-        let mut x = first_x;
-        while x <= canvas.right() + 0.5 {
-            painter.circle_filled(pos2(x, y), 1.15, DOT);
-            x += spacing;
+    for ky in first_ky..=last_ky {
+        for kx in first_kx..=last_kx {
+            let point = origin + vec2(kx as f32 * spacing, ky as f32 * spacing);
+            let major = kx.rem_euclid(4) == 0 && ky.rem_euclid(4) == 0;
+            let arm = if major { 4.2 } else { 2.4 };
+            let color = if major { GRID_MAJOR } else { GRID_MINOR };
+            let stroke = Stroke::new(if major { 1.25 } else { 1.0 }, color);
+            painter.line_segment([point - vec2(arm, 0.0), point + vec2(arm, 0.0)], stroke);
+            painter.line_segment([point - vec2(0.0, arm), point + vec2(0.0, arm)], stroke);
         }
-        y += spacing;
     }
 }
 
 fn paint_empty_state(painter: &Painter, canvas: Rect) {
     let center_x = canvas.center().x;
-    let top = canvas.center().y - 102.0;
-    let origin = pos2(center_x, top + 46.0);
+    let top = canvas.center().y - 110.0;
+    let origin = pos2(center_x, top + 62.0);
 
-    // Ghost boxes
-    let a = Rect::from_min_size(origin + vec2(-132.0, -14.0), vec2(96.0, 56.0));
-    let b = Rect::from_min_size(origin + vec2(36.0, -46.0), vec2(92.0, 56.0));
+    let a = Rect::from_min_size(origin + vec2(-170.0, -2.0), vec2(124.0, 68.0));
+    let b = Rect::from_min_size(origin + vec2(46.0, -56.0), vec2(124.0, 68.0));
+    let frame = Rect::from_min_max(origin + vec2(-194.0, -80.0), origin + vec2(194.0, 86.0));
 
-    let soft_shadow = Shadow {
-        offset: [0, 4],
-        blur: 12,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(0x22, 0x1C, 0x12, 18),
-    };
-    painter.add(soft_shadow.as_shape(a, CornerRadius::same(13)));
-    painter.add(soft_shadow.as_shape(b, CornerRadius::same(13)));
+    // Registration frame with corner brackets and center ticks.
+    paint_corner_brackets(painter, frame, 10.0, 1.25, GRID_MAJOR);
+    for point in [origin + vec2(0.0, -80.0), origin + vec2(0.0, 86.0)] {
+        let stroke = Stroke::new(1.0, GRID_MAJOR);
+        painter.line_segment([point - vec2(4.0, 0.0), point + vec2(4.0, 0.0)], stroke);
+        painter.line_segment([point - vec2(0.0, 4.0), point + vec2(0.0, 4.0)], stroke);
+    }
 
+    // Two wireframe boxes
     painter.rect(
         a,
-        CornerRadius::same(13),
-        Color32::from_rgb(0xFE, 0xFD, 0xFB),
-        Stroke::new(1.0, BORDER),
+        CornerRadius::ZERO,
+        SURFACE,
+        Stroke::new(1.5, INK),
         StrokeKind::Inside,
     );
     painter.rect(
         b,
-        CornerRadius::same(13),
-        Color32::from_rgb(0xFF, 0xFE, 0xFC),
-        Stroke::new(1.0, BORDER_STRONG),
+        CornerRadius::ZERO,
+        SURFACE,
+        Stroke::new(1.5, INK),
         StrokeKind::Inside,
     );
-
-    // Skeleton text lines
-    painter.rect_filled(
-        Rect::from_min_size(a.min + vec2(16.0, 19.0), vec2(40.0, 6.0)),
-        CornerRadius::same(3),
-        Color32::from_rgb(0xCE, 0xC9, 0xBF),
+    theme::paint_label(
+        painter,
+        pos2(a.left(), a.top() - 15.0),
+        "N01",
+        theme::font_mono_medium(9.2),
+        MUTED,
+        0.8,
     );
-    painter.rect_filled(
-        Rect::from_min_size(a.min + vec2(16.0, 32.0), vec2(26.0, 5.5)),
-        CornerRadius::same(3),
-        Color32::from_rgb(0xE4, 0xDF, 0xD6),
+    theme::paint_label(
+        painter,
+        pos2(b.left(), b.top() - 15.0),
+        "N02",
+        theme::font_mono_medium(9.2),
+        MUTED,
+        0.8,
     );
-    painter.rect_filled(
-        Rect::from_min_size(b.min + vec2(15.0, 19.0), vec2(38.0, 6.0)),
-        CornerRadius::same(3),
-        Color32::from_rgb(0xC8, 0xC3, 0xB8),
-    );
-    painter.rect_filled(
-        Rect::from_min_size(b.min + vec2(15.0, 32.0), vec2(22.0, 5.5)),
-        CornerRadius::same(3),
-        Color32::from_rgb(0xE4, 0xDF, 0xD6),
-    );
-
-    // Connector arrow from the coral handle of the first box to the second
-    let start = pos2(a.right(), a.center().y);
-    let end = pos2(b.left(), b.center().y);
-    let curve = Curve {
-        points: [start, start + vec2(38.0, 0.0), end - vec2(38.0, 0.0), end],
-    };
-    paint_curve(painter, curve, ACCENT, 2.1, 10.5, 4.7);
-
-    // Handle circle on the first box
-    painter.circle_filled(start, 7.2, SURFACE);
-    painter.circle(start, 7.2, ACCENT, Stroke::new(2.0, ACCENT));
-    theme::paint_plus_icon(painter, start, 6.4, ACCENT, 1.7);
-
-    // Copy
     painter.text(
-        pos2(center_x, top + 114.0),
-        Align2::CENTER_CENTER,
-        "A blank canvas.",
-        theme::font_semibold(24.0),
+        pos2(a.left() + 18.0, a.center().y),
+        Align2::LEFT_CENTER,
+        "Start here",
+        theme::font_medium(15.5),
         INK,
     );
     painter.text(
-        pos2(center_x, top + 148.0),
-        Align2::CENTER_CENTER,
-        "Double-click anywhere to drop your first box.",
-        theme::font_regular(14.3),
-        MUTED,
+        pos2(b.left() + 18.0, b.center().y),
+        Align2::LEFT_CENTER,
+        "Next step",
+        theme::font_medium(15.5),
+        INK,
     );
-    painter.text(
-        pos2(center_x, top + 174.0),
-        Align2::CENTER_CENTER,
-        "Then hover a box and drag the coral dot to connect another.",
-        theme::font_regular(13.0),
-        FAINT,
+
+    // Orthogonal orange arrow from the first box's handle to the second box.
+    let start = pos2(a.right(), a.center().y);
+    let end = pos2(b.left(), b.center().y);
+    let mid_x = (start.x + end.x) * 0.5;
+    let path = simplify_edge_path(vec![start, pos2(mid_x, start.y), pos2(mid_x, end.y), end]);
+    paint_edge_path(painter, &path, ACCENT, 2.0, 9.8, 4.5, false);
+
+    painter.circle(start, 7.5, ACCENT, Stroke::new(1.5, INK));
+    theme::paint_plus_icon(painter, start, 6.6, Color32::WHITE, 1.8);
+
+    // Copy
+    theme::paint_centered(
+        painter,
+        pos2(center_x, top + 178.0),
+        "START WITH A BOX.",
+        theme::font_semibold(28.0),
+        INK,
+        0.8,
+    );
+    theme::paint_centered(
+        painter,
+        pos2(center_x, top + 212.0),
+        "DOUBLE-CLICK ANYWHERE TO PLACE YOUR FIRST NODE",
+        theme::font_mono_medium(10.8),
+        INK_SOFT,
+        0.5,
+    );
+    theme::paint_centered(
+        painter,
+        pos2(center_x, top + 235.0),
+        "THEN HOVER A BOX AND DRAG THE ORANGE HANDLE TO CONNECT",
+        theme::font_mono(10.0),
+        MUTED,
+        0.3,
     );
 }
 

@@ -2,7 +2,7 @@
 
 A small native diagramming app written in Rust with [`eframe`](https://github.com/emilk/egui/tree/main/crates/eframe) / `egui`.
 
-Track is a warm, distraction-free canvas for thinking in boxes and arrows. Each box has an editable label and an optional plain-text document attached to it.
+Track is a flat, high-contrast wireframe canvas for thinking in boxes and arrows. The interface is stripped back to black, paper white, drafting-grid crosses and a single signal-orange accent, with monospaced technical chrome and orthogonal connectors. Each box has an editable label and an optional plain-text document attached to it.
 
 ## Run
 
@@ -10,9 +10,9 @@ Track is a warm, distraction-free canvas for thinking in boxes and arrows. Each 
 cargo run --release
 ```
 
-Requires Rust 1.95 or newer (edition 2024) and a working OpenGL setup.
+Requires Rust 1.95 or newer (edition 2024) and a working graphics driver. Rendering uses `wgpu`: Metal on macOS, and Vulkan / DX12 / GL fallbacks on other platforms.
 
-On Linux, install the usual windowing/GL development packages first, for example on Ubuntu:
+On Linux, install the usual windowing development packages first, for example on Ubuntu:
 
 ```sh
 sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
@@ -25,14 +25,14 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
 | Action | Result |
 | --- | --- |
 | Double-click empty canvas | Creates a new box at the pointer and highlights it. |
-| Hover a box | Reveals a small coral **+** circle embedded in the box's right outline. |
-| Drag from the **+** circle | Draws a directed arrow; drop it on another box to connect them. |
-| Click a box | Highlights it. The highlighted box has two round buttons above it. |
+| Hover a box | Reveals a small orange **+** circle embedded in the box's right outline. |
+| Drag from the **+** circle | Draws a directed orthogonal arrow (dashed while free, solid while hovering a valid target); drop it on another box to connect them. |
+| Click a box | Highlights it with an orange outline and corner brackets. The highlighted box has two square buttons above it. |
 | Type while one box is highlighted | Edits the box's label. `Backspace`, `Enter`, paste and multi-line labels are supported. |
 | Document button above box | Opens a sidebar with an editable plain-text document for that box. |
 | **×** button above box | Deletes the box together with every arrow touching it. |
 | Drag a box | Moves it (and all arrows update). |
-| Drag on empty canvas | Rubber-band selection. Every box it touches is highlighted; no action buttons are shown. |
+| Drag on empty canvas | Rubber-band selection with a flat orange tint and outline. Every box it touches is highlighted with an orange border; no action buttons are shown. |
 | Drag any highlighted box in a multi-selection | Moves the whole highlighted group together. |
 | `Delete` / `Backspace` with multiple boxes highlighted | Deletes all highlighted boxes and their adjacent arrows. |
 | Click one box of a multi-selection without moving | Collapses the selection to that single box. |
@@ -58,8 +58,8 @@ The tests drive the real UI code with synthetic pointer and keyboard input, cove
 
 - `src/main.rs` — native window setup and the programmatically drawn app icon.
 - `src/model.rs` — the diagram model (`Node`, `Edge`, `Diagram`) and model tests.
-- `src/theme.rs` — palette, typography, embedded Inter fonts and small painted icons.
-- `src/app.rs` — canvas rendering, pointer/keyboard interaction state machine, sidebar, and UI tests.
-- `assets/fonts/` — Inter static fonts (SIL Open Font License, see `Inter-LICENSE.txt`).
+- `src/theme.rs` — palette, typography, embedded fonts and small wireframe icons.
+- `src/app.rs` — canvas rendering, orthogonal edge routing, pointer/keyboard interaction state machine, sidebar, and UI tests.
+- `assets/fonts/` — Inter and JetBrains Mono static fonts (SIL Open Font License; see `Inter-LICENSE.txt` and `JetBrainsMono-OFL.txt`).
 
 The board is kept in memory for the running session.

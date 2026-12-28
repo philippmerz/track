@@ -13,7 +13,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([960.0, 620.0])
             .with_icon(Arc::new(app_icon())),
-        renderer: eframe::Renderer::Glow,
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
 
@@ -24,72 +24,79 @@ fn main() -> eframe::Result {
     )
 }
 
-/// A small macOS-style rounded app icon drawn programmatically: a dark "track"
-/// tile with two connected nodes, the second one in the coral accent colour.
+/// A flat wireframe app icon drawn programmatically: a black tile with a white
+/// inner frame and an orthogonal connector running from an orange node to a
+/// white node.
 fn app_icon() -> egui::IconData {
     const SIZE: u32 = 64;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut rgba = vec![[0u8; 4]; (SIZE * SIZE) as usize];
 
-    let ink = (0x1E_u8, 0x1D_u8, 0x1A_u8);
-    let paper = (0xFC_u8, 0xFB_u8, 0xF8_u8);
-    let accent = (0xED_u8, 0x5A_u8, 0x34_u8);
+    let ink = (0x0B_u8, 0x0B_u8, 0x0A_u8);
+    let white = (0xFF_u8, 0xFF_u8, 0xFF_u8);
+    let accent = (0xFF_u8, 0x4D_u8, 0x00_u8);
 
-    let a = (22.0_f32, 23.0_f32);
-    let b = (42.0_f32, 41.0_f32);
+    let a = (21.0_f32, 22.0_f32);
+    let c1 = (37.0_f32, 22.0_f32);
+    let c2 = (37.0_f32, 40.0_f32);
+    let b = (44.0_f32, 40.0_f32);
 
     for y in 0..SIZE {
         for x in 0..SIZE {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
 
-            // Rounded-square tile: half size 29, corner radius 14.
-            let qx = (px - 32.0).abs() - (29.0 - 14.0);
-            let qy = (py - 32.0).abs() - (29.0 - 14.0);
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-            let sdf = outside + qx.max(qy).min(0.0) - 14.0;
-            let tile_alpha = smooth_alpha(-sdf, 0.7);
+            let tile_sdf = rounded_rect_sdf(px, py, 32.0, 32.0, 30.0, 10.0);
+            let tile_alpha = smooth_alpha(-tile_sdf, 0.8);
             if tile_alpha <= 0.0 {
                 continue;
             }
 
             let mut color = ink;
 
-            // Thick rounded line between the two nodes.
-            let line_alpha = segment_alpha((px, py), a, b, 2.3);
-            color = blend(color, paper, line_alpha);
+            let wire = segment_alpha((px, py), a, c1, 1.4)
+                .max(segment_alpha((px, py), c1, c2, 1.4))
+                .max(segment_alpha((px, py), c2, b, 1.4));
+            color = blend(color, white, wire);
 
-            // First node (cream) and second node (coral), with a paper ring behind it.
-            let ring_b = circle_alpha((px, py), b, 8.2);
-            color = blend(color, paper, ring_b);
-            let node_a = circle_alpha((px, py), a, 5.3);
-            color = blend(color, paper, node_a);
-            let node_b = circle_alpha((px, py), b, 6.0);
-            color = blend(color, accent, node_b);
+            let frame_sdf = rounded_rect_sdf(px, py, 32.0, 32.0, 24.0, 4.0);
+            let frame = smooth_alpha(1.1 - frame_sdf.abs(), 1.0);
+            color = blend(color, white, frame);
 
-            let idx = ((y * SIZE + x) * 4) as usize;
-            rgba[idx] = color.0;
-            rgba[idx + 1] = color.1;
-            rgba[idx + 2] = color.2;
-            rgba[idx + 3] = (tile_alpha * 255.0).round() as u8;
+            let node_a = square_alpha(px, py, a.0, a.1, 4.8);
+            color = blend(color, accent, node_a);
+            let node_b = square_alpha(px, py, b.0, b.1, 4.8);
+            color = blend(color, white, node_b);
+
+            let idx = (y * SIZE + x) as usize;
+            rgba[idx] = [
+                color.0,
+                color.1,
+                color.2,
+                (tile_alpha * 255.0).round() as u8,
+            ];
         }
     }
 
     egui::IconData {
-        rgba,
+        rgba: rgba.into_iter().flatten().collect(),
         width: SIZE,
         height: SIZE,
     }
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, half: f32, radius: f32) -> f32 {
+    let qx = (px - cx).abs() - (half - radius);
+    let qy = (py - cy).abs() - (half - radius);
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius
 }
 
 fn smooth_alpha(distance_inside: f32, feather: f32) -> f32 {
     (distance_inside / feather + 0.5).clamp(0.0, 1.0)
 }
 
-fn circle_alpha(point: (f32, f32), center: (f32, f32), radius: f32) -> f32 {
-    let dx = point.0 - center.0;
-    let dy = point.1 - center.1;
-    let dist = (dx * dx + dy * dy).sqrt();
-    smooth_alpha(radius - dist, 1.0)
+fn square_alpha(px: f32, py: f32, cx: f32, cy: f32, half: f32) -> f32 {
+    let distance = (px - cx).abs().max((py - cy).abs());
+    smooth_alpha(half - distance, 1.0)
 }
 
 fn segment_alpha(point: (f32, f32), a: (f32, f32), b: (f32, f32), half_width: f32) -> f32 {
