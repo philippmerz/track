@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::text::CCursor;
@@ -9,44 +8,35 @@ use eframe::egui::{
     Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use crate::canvas;
 use crate::model::{Diagram, NODE_MIN_HEIGHT, NODE_WIDTH, Node, NodeId};
-use crate::theme::{
-    self, ACCENT, ACCENT_TINT, BORDER, CANVAS_BG, EDGE, EDGE_ACTIVE, FAINT, GRID_MAJOR, GRID_MINOR,
-    INK, INK_SOFT, MUTED, PANEL_BG, SURFACE, TOPBAR_BG, TOPBAR_KEY_BG, TOPBAR_LINE, TOPBAR_MUTED,
-};
+use crate::theme::{self, ACCENT, BLACK, LINE, TEXT_FAINT, TEXT_MUTED, TEXT_SECONDARY, WHITE};
 
 // ---------------------------------------------------------------------------
-// Geometry & layout constants
+// Layout constants
 // ---------------------------------------------------------------------------
 
 const TOPBAR_HEIGHT: f32 = 64.0;
 const DOC_PANEL_WIDTH: f32 = 360.0;
+const DOC_PADDING_X: f32 = 24.0;
 
-const NODE_PAD_X: f32 = 20.0;
-const NODE_PAD_TOP: f32 = 21.0;
-const NODE_PAD_BOTTOM: f32 = 21.0;
-const NODE_NOTE_RESERVE: f32 = 17.0;
-const CONTENT_FONT_SIZE: f32 = 16.0;
-const CONTENT_LINE_HEIGHT: f32 = 24.0;
-
-const GRID_SPACING: f32 = 32.0;
 const PORT_HIT_RADIUS: f32 = 12.0;
 
 const ACTION_SIZE: f32 = 34.0;
 const ACTION_GAP: f32 = 6.0;
+const ACTION_HIT_SLOP: f32 = 2.0;
 const ACTION_GAP_ABOVE: f32 = 10.0;
+const NODE_TOP_CLEARANCE: f32 = 56.0;
 
 const DRAG_THRESHOLD: f32 = 4.0;
-const NODE_TOP_CLEARANCE: f32 = 56.0;
 const DOUBLE_CLICK_DELAY: f64 = 0.40;
 const DOUBLE_CLICK_DISTANCE: f32 = 6.0;
+
 const MIN_ZOOM: f32 = 0.45;
 const MAX_ZOOM: f32 = 2.0;
 
-const DOC_INK: Color32 = INK;
-
 // ---------------------------------------------------------------------------
-// App state
+// View transform
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -64,10 +54,117 @@ impl Default for View {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl View {
+    fn world_to_screen(self, canvas: Rect, pos: Pos2) -> Pos2 {
+        canvas.min + self.pan + pos.to_vec2() * self.zoom
+    }
+
+    fn screen_to_world(self, canvas: Rect, pos: Pos2) -> Pos2 {
+        (((pos - canvas.min) - self.pan) / self.zoom).to_pos2()
+    }
+
+    fn zoom_about(&mut self, canvas: Rect, cursor: Pos2, factor: f32) {
+        let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (new_zoom - self.zoom).abs() < 1e-5 {
+            return;
+        }
+        let world_under_cursor = ((cursor - canvas.min) - self.pan) / self.zoom;
+        self.pan = (cursor - canvas.min) - world_under_cursor * new_zoom;
+        self.zoom = new_zoom;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input & pointer state
+// ---------------------------------------------------------------------------
+
+/// Everything the canvas needs from egui for one frame, read in one place.
+#[derive(Clone, Copy, Debug)]
+struct CanvasInput {
+    now: f64,
+    pointer: Option<Pos2>,
+    press_pos: Option<Pos2>,
+    release_pos: Option<Pos2>,
+    primary_pressed: bool,
+    primary_down: bool,
+    primary_released: bool,
+    middle_pressed: bool,
+    middle_down: bool,
+    middle_released: bool,
+    space_down: bool,
+    shift_down: bool,
+    scroll_delta: Vec2,
+    zoom_delta: f32,
+    reset_view: bool,
+}
+
+impl CanvasInput {
+    fn read(ctx: &egui::Context) -> Self {
+        ctx.input(|input| {
+            let pointer = input.pointer.latest_pos();
+            let primary_pressed = input.pointer.primary_pressed();
+            let primary_released = input.pointer.primary_released();
+            let press_pos = if primary_pressed {
+                input.pointer.press_origin().or(pointer)
+            } else {
+                None
+            };
+            let release_pos = if primary_released { pointer } else { None };
+            Self {
+                now: input.time,
+                pointer,
+                press_pos,
+                release_pos,
+                primary_pressed,
+                primary_down: input.pointer.primary_down(),
+                primary_released,
+                middle_pressed: input.pointer.button_pressed(PointerButton::Middle),
+                middle_down: input.pointer.button_down(PointerButton::Middle),
+                middle_released: input.pointer.button_released(PointerButton::Middle),
+                space_down: input.key_down(Key::Space),
+                shift_down: input.modifiers.shift,
+                scroll_delta: input.smooth_scroll_delta,
+                zoom_delta: input.zoom_delta(),
+                reset_view: input.modifiers.command && input.key_pressed(Key::Num0),
+            }
+        })
+    }
+
+    fn pointer_inside(&self, rect: Rect) -> Option<Pos2> {
+        self.pointer.filter(|pos| rect.contains(*pos))
+    }
+
+    fn press_inside(&self, rect: Rect) -> Option<Pos2> {
+        self.press_pos.filter(|pos| rect.contains(*pos))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CanvasClick {
+    at: f64,
+    pos: Pos2,
+}
+
+// ---------------------------------------------------------------------------
+// Interaction state machine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ActionKind {
     Document,
     Delete,
+}
+
+impl ActionKind {
+    const ALL: [Self; 2] = [Self::Document, Self::Delete];
+
+    fn tooltip(self, doc_open: bool) -> &'static str {
+        match self {
+            Self::Document if doc_open => "Close document",
+            Self::Document => "Open document",
+            Self::Delete => "Delete box",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,13 +183,9 @@ impl ActionButtons {
     }
 
     fn hit(self, pos: Pos2) -> Option<ActionKind> {
-        if self.doc.expand(2.0).contains(pos) {
-            Some(ActionKind::Document)
-        } else if self.delete.expand(2.0).contains(pos) {
-            Some(ActionKind::Delete)
-        } else {
-            None
-        }
+        ActionKind::ALL
+            .into_iter()
+            .find(|&kind| self.rect_for(kind).expand(ACTION_HIT_SLOP).contains(pos))
     }
 }
 
@@ -110,23 +203,26 @@ enum PanButton {
 }
 
 #[derive(Clone, Debug)]
+struct MarqueeDrag {
+    start: Pos2,
+    base: BTreeSet<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+struct NodeDrag {
+    press_origin: Pos2,
+    origins: Vec<(NodeId, Pos2)>,
+    clicked: NodeId,
+    collapse_on_click: bool,
+    moved: bool,
+}
+
+#[derive(Clone, Debug)]
 enum Interaction {
-    None,
-    PendingCanvas {
-        start: Pos2,
-        base: BTreeSet<NodeId>,
-    },
-    Marquee {
-        start: Pos2,
-        base: BTreeSet<NodeId>,
-    },
-    DraggingNodes {
-        press_origin: Pos2,
-        origins: Vec<(NodeId, Pos2)>,
-        clicked: NodeId,
-        collapse_on_click: bool,
-        moved: bool,
-    },
+    Idle,
+    PendingCanvas(MarqueeDrag),
+    Marquee(MarqueeDrag),
+    DraggingNodes(NodeDrag),
     DraggingEdge {
         source: NodeId,
         cursor: Pos2,
@@ -139,10 +235,37 @@ enum Interaction {
 }
 
 impl Interaction {
-    fn is_none(&self) -> bool {
-        matches!(self, Self::None)
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
     }
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HoverState {
+    action: Option<ActionKind>,
+    node: Option<NodeId>,
+    port: Option<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+struct SceneContext<'a> {
+    canvas: Rect,
+    input: &'a CanvasInput,
+    buttons: Option<ActionButtons>,
+    hover: HoverState,
+    doc_focused: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NodePaintState {
+    now: f64,
+    hovered_node: Option<NodeId>,
+    doc_focused: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
 
 pub struct TrackApp {
     diagram: Diagram,
@@ -154,7 +277,7 @@ pub struct TrackApp {
     interaction: Interaction,
     pressed_action: Option<PressedAction>,
     caret_epoch: f64,
-    last_canvas_click: Option<(f64, Pos2)>,
+    last_canvas_click: Option<CanvasClick>,
     last_canvas_rect: Option<Rect>,
 }
 
@@ -167,7 +290,7 @@ impl Default for TrackApp {
             doc_focus_pending: false,
             doc_editor_id: Id::unique("track_document_editor"),
             view: View::default(),
-            interaction: Interaction::None,
+            interaction: Interaction::Idle,
             pressed_action: None,
             caret_epoch: 0.0,
             last_canvas_click: None,
@@ -178,19 +301,64 @@ impl Default for TrackApp {
 
 impl TrackApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install_style(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         Self::default()
+    }
+
+    /// Build the whole application UI into the given root `Ui`.
+    pub(crate) fn show(&mut self, ui: &mut Ui) {
+        self.close_stale_document();
+
+        egui::Panel::top("track_header")
+            .exact_size(TOPBAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE)
+            .show(ui, |ui| self.top_bar(ui));
+
+        if self.doc_node.is_some() {
+            egui::Panel::right("track_document_panel")
+                .exact_size(DOC_PANEL_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show(ui, |ui| self.document_panel(ui));
+        }
+
+        egui::CentralPanel::no_frame().show(ui, |ui| self.canvas_ui(ui));
+    }
+
+    fn close_stale_document(&mut self) {
+        if let Some(doc_node) = self.doc_node
+            && !self.diagram.has_node(doc_node)
+        {
+            self.doc_node = None;
+            self.doc_focus_pending = false;
+        }
+    }
+
+    fn close_document(&mut self, ctx: &egui::Context) {
+        ctx.memory_mut(|memory| memory.surrender_focus(self.doc_editor_id));
+        self.doc_node = None;
+        self.doc_focus_pending = false;
     }
 
     // -----------------------------------------------------------------------
     // Top bar
     // -----------------------------------------------------------------------
 
-    fn top_bar(&mut self, ui: &mut Ui) {
+    fn top_bar(&self, ui: &mut Ui) {
         let rect = ui.max_rect();
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, CornerRadius::ZERO, TOPBAR_BG);
+        painter.rect_filled(rect, CornerRadius::ZERO, BLACK);
+        painter.line_segment(
+            [
+                pos2(rect.left(), rect.bottom() - 0.5),
+                pos2(rect.right(), rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, LINE),
+        );
 
         let center_y = rect.center().y;
         let logo_rect =
@@ -203,7 +371,7 @@ impl TrackApp {
             center_y,
             "TRACK",
             theme::font_mono_bold(18.0),
-            Color32::WHITE,
+            WHITE,
             1.6,
         );
 
@@ -213,7 +381,7 @@ impl TrackApp {
                 pos2(divider_x, center_y - 11.0),
                 pos2(divider_x, center_y + 11.0),
             ],
-            Stroke::new(1.0, TOPBAR_LINE),
+            Stroke::new(1.0, LINE),
         );
         theme::paint_left_center(
             &painter,
@@ -221,15 +389,14 @@ impl TrackApp {
             center_y,
             "UNTITLED BOARD",
             theme::font_mono(11.2),
-            TOPBAR_MUTED,
+            TEXT_MUTED,
             0.9,
         );
 
-        self.paint_top_hints(ui, &painter, rect);
+        Self::paint_top_hints(ui, &painter, rect);
     }
 
-    fn paint_top_hints(&self, ui: &Ui, painter: &Painter, rect: Rect) {
-        let ctx = ui.ctx();
+    fn paint_top_hints(ui: &Ui, painter: &Painter, rect: Rect) {
         let hints = [
             ("DOUBLE-CLICK", "ADD NODE"),
             ("DRAG", "SELECT"),
@@ -237,44 +404,42 @@ impl TrackApp {
         ];
         let key_font = theme::font_mono_medium(9.8);
         let label_font = theme::font_mono(9.8);
-        let key_tracking = 0.5;
-        let label_tracking = 0.5;
-        let key_h = 22.0;
-        let key_pad = 7.0;
-        let gap_key_label = 7.0;
-        let gap_items = 20.0;
+        let tracking = 0.5;
+        let key_height = 22.0;
+        let key_padding = 7.0;
+        let key_label_gap = 7.0;
+        let item_gap = 20.0;
 
-        let mut key_widths = Vec::with_capacity(hints.len());
-        let mut label_widths = Vec::with_capacity(hints.len());
-        for (key, label) in hints {
-            key_widths.push(
-                theme::measure_text(ctx, key, key_font.clone(), key_tracking) + key_pad * 2.0,
-            );
-            label_widths.push(theme::measure_text(
-                ctx,
-                label,
-                label_font.clone(),
-                label_tracking,
-            ));
-        }
-
-        let total: f32 = key_widths
+        let key_widths: Vec<f32> = hints
             .iter()
-            .zip(label_widths.iter())
-            .map(|(k, l)| k + gap_key_label + l)
-            .sum::<f32>()
-            + gap_items * (hints.len() as f32 - 1.0);
+            .map(|(key, _)| {
+                theme::measure_text(ui.ctx(), key, key_font.clone(), tracking) + key_padding * 2.0
+            })
+            .collect();
+        let label_widths: Vec<f32> = hints
+            .iter()
+            .map(|(_, label)| theme::measure_text(ui.ctx(), label, label_font.clone(), tracking))
+            .collect();
 
-        let mut x = rect.right() - 24.0 - total;
+        let total_width: f32 = key_widths
+            .iter()
+            .zip(&label_widths)
+            .map(|(key, label)| key + key_label_gap + label)
+            .sum::<f32>()
+            + item_gap * (hints.len() as f32 - 1.0);
+
+        let mut x = rect.right() - 24.0 - total_width;
         let center_y = rect.center().y;
-        for (i, (key, label)) in hints.iter().enumerate() {
-            let key_rect =
-                Rect::from_min_size(pos2(x, center_y - key_h * 0.5), vec2(key_widths[i], key_h));
+        for (index, (key, label)) in hints.iter().enumerate() {
+            let key_rect = Rect::from_min_size(
+                pos2(x, center_y - key_height * 0.5),
+                vec2(key_widths[index], key_height),
+            );
             painter.rect(
                 key_rect,
                 CornerRadius::ZERO,
-                TOPBAR_KEY_BG,
-                Stroke::new(1.0, TOPBAR_LINE),
+                BLACK,
+                Stroke::new(1.0, LINE),
                 StrokeKind::Inside,
             );
             theme::paint_centered(
@@ -282,20 +447,20 @@ impl TrackApp {
                 key_rect.center(),
                 key,
                 key_font.clone(),
-                Color32::WHITE,
-                key_tracking,
+                WHITE,
+                tracking,
             );
-            x += key_widths[i] + gap_key_label;
+            x += key_widths[index] + key_label_gap;
             theme::paint_left_center(
                 painter,
                 x,
                 center_y,
                 label,
                 label_font.clone(),
-                TOPBAR_MUTED,
-                label_tracking,
+                TEXT_MUTED,
+                tracking,
             );
-            x += label_widths[i] + gap_items;
+            x += label_widths[index] + item_gap;
         }
     }
 
@@ -320,106 +485,126 @@ impl TrackApp {
         let editor_id = Id::unique(("track_document_editor", node_id));
         self.doc_editor_id = editor_id;
 
-        let clean_title = node
+        let title = node
             .content
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let has_title = !clean_title.is_empty();
 
-        painter.rect_filled(rect, CornerRadius::ZERO, PANEL_BG);
+        painter.rect_filled(rect, CornerRadius::ZERO, BLACK);
         painter.line_segment(
             [
                 pos2(rect.left(), rect.top()),
                 pos2(rect.left(), rect.bottom()),
             ],
-            Stroke::new(1.0, INK),
+            Stroke::new(1.0, WHITE),
         );
 
-        let left = rect.left() + 24.0;
-        let content_width = rect.width() - 48.0;
+        let close_clicked = self.paint_document_header(ui, &painter, rect, node_id);
+        self.paint_document_title(&painter, rect, &title);
+        let word_count = self.edit_document(ui, rect, node_id, editor_id);
+        self.paint_document_footer(&painter, rect, word_count);
 
-        // Header
-        let header_cy = rect.top() + 38.0;
+        if close_clicked {
+            self.close_document(&ctx);
+            ctx.request_repaint();
+        }
+    }
+
+    fn paint_document_header(
+        &self,
+        ui: &mut Ui,
+        painter: &Painter,
+        rect: Rect,
+        node_id: NodeId,
+    ) -> bool {
+        let left = rect.left() + DOC_PADDING_X;
+        let center_y = rect.top() + 38.0;
+
         painter.rect_filled(
-            Rect::from_min_size(pos2(left, header_cy - 4.0), vec2(8.0, 8.0)),
+            Rect::from_min_size(pos2(left, center_y - 4.0), vec2(8.0, 8.0)),
             CornerRadius::ZERO,
             ACCENT,
         );
-        let doc_label = theme::paint_left_center(
-            &painter,
+        let title_rect = theme::paint_left_center(
+            painter,
             left + 17.0,
-            header_cy,
+            center_y,
             "DOCUMENT",
             theme::font_mono_bold(10.5),
-            INK,
+            WHITE,
             1.4,
         );
         painter.line_segment(
             [
-                pos2(doc_label.right() + 9.0, header_cy - 6.0),
-                pos2(doc_label.right() + 9.0, header_cy + 6.0),
+                pos2(title_rect.right() + 9.0, center_y - 6.0),
+                pos2(title_rect.right() + 9.0, center_y + 6.0),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, LINE),
         );
         theme::paint_left_center(
-            &painter,
-            doc_label.right() + 17.0,
-            header_cy,
+            painter,
+            title_rect.right() + 17.0,
+            center_y,
             &format!("N{node_id:02}"),
             theme::font_mono_medium(10.5),
-            MUTED,
+            TEXT_MUTED,
             0.8,
         );
 
         let close_rect =
-            Rect::from_center_size(pos2(rect.right() - 40.0, header_cy), vec2(30.0, 30.0));
-        let close_resp = ui
+            Rect::from_center_size(pos2(rect.right() - 40.0, center_y), vec2(30.0, 30.0));
+        let close_response = ui
             .interact(
                 close_rect,
                 Id::unique("track_document_close"),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        let close_hovered = close_resp.hovered();
+        let close_hovered = close_response.hovered();
         painter.rect(
             close_rect,
             CornerRadius::ZERO,
-            if close_hovered { INK } else { SURFACE },
-            Stroke::new(1.5, INK),
+            if close_hovered { WHITE } else { BLACK },
+            Stroke::new(1.5, WHITE),
             StrokeKind::Inside,
         );
         theme::paint_x_icon(
-            &painter,
+            painter,
             close_rect.center(),
             12.0,
-            if close_hovered { Color32::WHITE } else { INK },
+            if close_hovered { BLACK } else { WHITE },
         );
-        let close_clicked = close_resp.clicked();
 
-        let line_one = rect.top() + 68.0;
+        let divider_y = rect.top() + 68.0;
         painter.line_segment(
-            [pos2(rect.left(), line_one), pos2(rect.right(), line_one)],
-            Stroke::new(1.0, INK),
+            [pos2(rect.left(), divider_y), pos2(rect.right(), divider_y)],
+            Stroke::new(1.0, LINE),
         );
 
-        // "Notes for" + the box label
+        close_response.clicked()
+    }
+
+    fn paint_document_title(&self, painter: &Painter, rect: Rect, title: &str) {
+        let left = rect.left() + DOC_PADDING_X;
+        let content_width = rect.width() - DOC_PADDING_X * 2.0;
+        let has_title = !title.is_empty();
+
         theme::paint_left_center(
-            &painter,
+            painter,
             left,
             rect.top() + 92.0,
             "NOTES FOR",
             theme::font_mono_medium(9.8),
-            MUTED,
+            TEXT_MUTED,
             1.2,
         );
 
-        let title_text = if has_title {
-            clean_title.as_str()
+        let (title_text, title_color) = if has_title {
+            (title, WHITE)
         } else {
-            "Untitled box"
+            ("Untitled box", TEXT_FAINT)
         };
-        let title_color = if has_title { INK } else { FAINT };
         let title_galley = painter.layout_job(theme::text_job(
             title_text,
             theme::font_semibold(20.5),
@@ -431,119 +616,120 @@ impl TrackApp {
         ));
         painter.galley(pos2(left, rect.top() + 106.0), title_galley, title_color);
 
-        let line_two = rect.top() + 170.0;
+        let divider_y = rect.top() + 170.0;
         painter.line_segment(
-            [pos2(left, line_two), pos2(rect.right() - 24.0, line_two)],
-            Stroke::new(1.0, BORDER),
+            [
+                pos2(left, divider_y),
+                pos2(rect.right() - DOC_PADDING_X, divider_y),
+            ],
+            Stroke::new(1.0, LINE),
         );
+    }
 
-        // Plain-text editor
+    fn edit_document(
+        &mut self,
+        ui: &mut Ui,
+        panel_rect: Rect,
+        node_id: NodeId,
+        editor_id: Id,
+    ) -> usize {
         let editor_rect = Rect::from_min_max(
-            pos2(left, rect.top() + 194.0),
-            pos2(rect.right() - 24.0, rect.bottom() - 62.0),
+            pos2(panel_rect.left() + DOC_PADDING_X, panel_rect.top() + 194.0),
+            pos2(
+                panel_rect.right() - DOC_PADDING_X,
+                panel_rect.bottom() - 62.0,
+            ),
         );
         let editor_width = editor_rect.width().max(80.0);
         let editor_min_height = editor_rect.height().max(80.0);
         let focus_pending = self.doc_focus_pending;
-        let text_font = theme::font_regular(15.5);
-        let hint_font = theme::font_mono(11.8);
-        let mut word_count = 0usize;
-
-        if let Some(node) = self.diagram.node_mut(node_id) {
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(editor_rect)
-                    .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(editor_rect);
-                    ScrollArea::vertical()
-                        .id_salt(("track_doc_scroll", node_id))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let response = ui.add(
-                                TextEdit::multiline(&mut node.note)
-                                    .id(editor_id)
-                                    .frame(Frame::NONE)
-                                    .desired_width(editor_width)
-                                    .desired_rows(1)
-                                    .min_size(vec2(editor_width, editor_min_height))
-                                    .font(text_font.clone())
-                                    .text_color(DOC_INK)
-                                    .hint_text(
-                                        RichText::new("// write notes, details, or context...")
-                                            .font(hint_font.clone())
-                                            .color(FAINT),
-                                    )
-                                    .margin(Margin::ZERO)
-                                    .lock_focus(true)
-                                    .cursor_at_end(true),
-                            );
-                            if focus_pending {
-                                response.request_focus();
-                            }
-                        });
-                },
-            );
-            word_count = node.note.split_whitespace().count();
-        }
-
         self.doc_focus_pending = false;
 
-        // Footer
-        let footer_line = rect.bottom() - 50.0;
-        painter.line_segment(
-            [
-                pos2(left, footer_line),
-                pos2(rect.right() - 24.0, footer_line),
-            ],
-            Stroke::new(1.0, BORDER),
+        let text_font = theme::font_regular(15.5);
+        let hint_font = theme::font_mono(11.8);
+        let Some(node) = self.diagram.node_mut(node_id) else {
+            return 0;
+        };
+
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(editor_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(editor_rect);
+                ScrollArea::vertical()
+                    .id_salt(("track_doc_scroll", node_id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            TextEdit::multiline(&mut node.note)
+                                .id(editor_id)
+                                .frame(Frame::NONE)
+                                .desired_width(editor_width)
+                                .desired_rows(1)
+                                .min_size(vec2(editor_width, editor_min_height))
+                                .font(text_font.clone())
+                                .text_color(WHITE)
+                                .hint_text(
+                                    RichText::new("// write notes, details, or context...")
+                                        .font(hint_font.clone())
+                                        .color(TEXT_FAINT),
+                                )
+                                .margin(Margin::ZERO)
+                                .lock_focus(true)
+                                .cursor_at_end(true),
+                        );
+                        if focus_pending {
+                            response.request_focus();
+                        }
+                    });
+            },
         );
-        let footer_cy = rect.bottom() - 25.0;
+
+        node.note.split_whitespace().count()
+    }
+
+    fn paint_document_footer(&self, painter: &Painter, rect: Rect, word_count: usize) {
+        let left = rect.left() + DOC_PADDING_X;
+        let right = rect.right() - DOC_PADDING_X;
+
+        let divider_y = rect.bottom() - 50.0;
+        painter.line_segment(
+            [pos2(left, divider_y), pos2(right, divider_y)],
+            Stroke::new(1.0, LINE),
+        );
+
+        let center_y = rect.bottom() - 25.0;
         painter.rect_filled(
-            Rect::from_center_size(pos2(left + 2.5, footer_cy), vec2(5.0, 5.0)),
+            Rect::from_center_size(pos2(left + 2.5, center_y), vec2(5.0, 5.0)),
             CornerRadius::ZERO,
-            ACCENT,
+            WHITE,
         );
         theme::paint_left_center(
-            &painter,
+            painter,
             left + 13.0,
-            footer_cy,
+            center_y,
             "PLAINTEXT",
             theme::font_mono_medium(9.8),
-            MUTED,
+            TEXT_MUTED,
             1.0,
         );
         painter.text(
-            pos2(rect.right() - 24.0, footer_cy),
+            pos2(right, center_y),
             Align2::RIGHT_CENTER,
             format!("WORDS {word_count:03}"),
             theme::font_mono_medium(9.8),
-            INK_SOFT,
+            TEXT_SECONDARY,
         );
-
-        if close_clicked {
-            ctx.memory_mut(|memory| memory.surrender_focus(editor_id));
-            self.doc_node = None;
-            self.doc_focus_pending = false;
-            ctx.request_repaint();
-        }
     }
 
     // -----------------------------------------------------------------------
-    // Canvas: layout helpers
+    // Geometry & hit testing
     // -----------------------------------------------------------------------
-
-    fn world_to_screen(&self, canvas: Rect, pos: Pos2) -> Pos2 {
-        canvas.min + self.view.pan + pos.to_vec2() * self.view.zoom
-    }
-
-    fn screen_to_world(&self, canvas: Rect, pos: Pos2) -> Pos2 {
-        (((pos - canvas.min) - self.view.pan) / self.view.zoom).to_pos2()
-    }
 
     fn node_screen_rect(&self, canvas: Rect, node: &Node) -> Rect {
         Rect::from_min_size(
-            self.world_to_screen(canvas, node.pos),
+            self.view.world_to_screen(canvas, node.pos),
             node.size * self.view.zoom,
         )
     }
@@ -552,9 +738,27 @@ impl TrackApp {
         let zoom = self.view.zoom;
         let doc_node = self.doc_node;
         for node in &mut self.diagram.nodes {
-            let layout = layout_node_text(ctx, node, doc_node == Some(node.id), zoom);
+            let layout = canvas::layout_node_text(ctx, node, doc_node == Some(node.id), zoom);
             node.size = vec2(NODE_WIDTH, layout.desired_height / zoom);
         }
+    }
+
+    fn single_selected(&self) -> Option<NodeId> {
+        let mut ids = self.selection.iter().copied();
+        let first = ids.next()?;
+        ids.next().is_none().then_some(first)
+    }
+
+    fn select_only(&mut self, id: NodeId) {
+        self.selection.clear();
+        self.selection.insert(id);
+    }
+
+    fn selected_node_origins(&self) -> Vec<(NodeId, Pos2)> {
+        self.selection
+            .iter()
+            .filter_map(|id| self.diagram.node(*id).map(|node| (*id, node.pos)))
+            .collect()
     }
 
     fn node_at(&self, canvas: Rect, pos: Pos2) -> Option<NodeId> {
@@ -591,22 +795,19 @@ impl TrackApp {
     }
 
     fn action_buttons(&self, canvas: Rect) -> Option<ActionButtons> {
-        if self.selection.len() != 1 {
-            return None;
-        }
-        let id = *self.selection.iter().next()?;
-        let node = self.diagram.node(id)?;
-        let node_rect = self.node_screen_rect(canvas, node);
+        let node_id = self.single_selected()?;
+        let node_rect = self.node_screen_rect(canvas, self.diagram.node(node_id)?);
+
+        // Don't leave floating buttons behind when the box is panned out of view.
         if !node_rect.expand(8.0).intersects(canvas) {
-            // The selected box was panned out of view; don't leave floating buttons behind.
             return None;
         }
 
-        let total = ACTION_SIZE * 2.0 + ACTION_GAP;
+        let total_width = ACTION_SIZE * 2.0 + ACTION_GAP;
         let margin = 12.0;
         let min_left = canvas.left() + margin;
-        let max_left = (canvas.right() - margin - total).max(min_left);
-        let left = (node_rect.right() - total).clamp(min_left, max_left);
+        let max_left = (canvas.right() - margin - total_width).max(min_left);
+        let left = (node_rect.right() - total_width).clamp(min_left, max_left);
         let top = (node_rect.top() - ACTION_GAP_ABOVE - ACTION_SIZE).max(canvas.top() + 10.0);
 
         let doc = Rect::from_min_size(pos2(left, top), vec2(ACTION_SIZE, ACTION_SIZE));
@@ -615,32 +816,182 @@ impl TrackApp {
             vec2(ACTION_SIZE, ACTION_SIZE),
         );
         Some(ActionButtons {
-            node: id,
+            node: node_id,
             doc,
             delete,
         })
     }
 
-    fn zoom_about(&mut self, canvas: Rect, cursor: Pos2, factor: f32) {
-        let new_zoom = (self.view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        if (new_zoom - self.view.zoom).abs() < 1e-5 {
+    fn document_editor_focused(&self, ctx: &egui::Context) -> bool {
+        self.doc_node.is_some()
+            && (ctx.text_edit_focused()
+                || ctx.memory(|memory| memory.has_focus(self.doc_editor_id)))
+    }
+
+    // -----------------------------------------------------------------------
+    // Canvas frame
+    // -----------------------------------------------------------------------
+
+    fn canvas_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let canvas_rect = ui.max_rect();
+        let input = CanvasInput::read(&ctx);
+
+        self.keep_selection_visible_after_resize(canvas_rect);
+        self.last_canvas_rect = Some(canvas_rect);
+        self.handle_scroll_and_zoom(canvas_rect, &input);
+        if input.reset_view {
+            self.view = View::default();
+        }
+
+        self.measure_nodes(&ctx);
+        self.process_pointer_input(&ctx, canvas_rect, &input);
+        self.handle_keyboard(&ctx, input.now);
+        // Labels, new nodes or a zoom reset may have changed the layout.
+        self.measure_nodes(&ctx);
+        self.close_stale_document();
+
+        self.paint_canvas(ui, &ctx, canvas_rect, &input);
+    }
+
+    /// When the document sidebar opens, the canvas narrows. Nudge the view so
+    /// the selected box that owns the clicked button stays visible.
+    fn keep_selection_visible_after_resize(&mut self, canvas: Rect) {
+        let Some(previous) = self.last_canvas_rect else {
+            return;
+        };
+        let shrank = canvas.right() < previous.right() - 0.5;
+        if !shrank || !self.interaction.is_idle() {
             return;
         }
-        let world = ((cursor - canvas.min) - self.view.pan) / self.view.zoom;
-        self.view.pan = (cursor - canvas.min) - world * new_zoom;
-        self.view.zoom = new_zoom;
+        let Some(id) = self.single_selected() else {
+            return;
+        };
+        let Some(node) = self.diagram.node(id) else {
+            return;
+        };
+
+        const MARGIN: f32 = 28.0;
+        let mut rect = self.node_screen_rect(canvas, node);
+        let overflow_right = rect.right() - (canvas.right() - MARGIN);
+        if overflow_right > 0.0 {
+            self.view.pan.x -= overflow_right;
+            rect = rect.translate(vec2(-overflow_right, 0.0));
+        }
+        let overflow_left = (canvas.left() + MARGIN) - rect.left();
+        if overflow_left > 0.0 {
+            self.view.pan.x += overflow_left;
+        }
+    }
+
+    fn handle_scroll_and_zoom(&mut self, canvas: Rect, input: &CanvasInput) {
+        if !self.interaction.is_idle() {
+            return;
+        }
+        let Some(pos) = input.pointer_inside(canvas) else {
+            return;
+        };
+        if (input.zoom_delta - 1.0).abs() > 0.001 {
+            self.view.zoom_about(canvas, pos, input.zoom_delta);
+        }
+        if input.scroll_delta != Vec2::ZERO {
+            self.view.pan += input.scroll_delta;
+        }
     }
 
     // -----------------------------------------------------------------------
-    // Canvas: interactions
+    // Pointer input
     // -----------------------------------------------------------------------
 
-    fn clear_doc_focus(&self, ctx: &egui::Context) {
-        ctx.memory_mut(|memory| memory.surrender_focus(self.doc_editor_id));
+    fn process_pointer_input(&mut self, ctx: &egui::Context, canvas: Rect, input: &CanvasInput) {
+        let actions_before = if input.primary_pressed || input.middle_pressed {
+            self.action_buttons(canvas)
+        } else {
+            None
+        };
+
+        if input.primary_pressed {
+            self.handle_primary_press(ctx, canvas, input, actions_before);
+        }
+        if input.middle_pressed {
+            self.handle_middle_press(ctx, canvas, input, actions_before);
+        }
+        if input.primary_released {
+            self.handle_action_release(ctx, input);
+        }
+
+        self.update_interaction(canvas, input);
     }
 
-    fn begin_primary_press(&mut self, canvas: Rect, ctx: &egui::Context, pos: Pos2) {
-        if ctx.input(|input| input.key_down(Key::Space)) {
+    fn handle_primary_press(
+        &mut self,
+        ctx: &egui::Context,
+        canvas: Rect,
+        input: &CanvasInput,
+        actions: Option<ActionButtons>,
+    ) {
+        self.pressed_action = None;
+        let Some(pos) = input.press_inside(canvas) else {
+            self.last_canvas_click = None;
+            return;
+        };
+
+        self.clear_doc_focus(ctx);
+
+        if let Some(buttons) = actions
+            && let Some(kind) = buttons.hit(pos)
+        {
+            self.last_canvas_click = None;
+            self.pressed_action = Some(PressedAction {
+                kind,
+                node: buttons.node,
+                rect: buttons.rect_for(kind),
+            });
+            self.interaction = Interaction::Idle;
+            return;
+        }
+
+        self.begin_primary_press(canvas, input, pos);
+    }
+
+    fn handle_middle_press(
+        &mut self,
+        ctx: &egui::Context,
+        canvas: Rect,
+        input: &CanvasInput,
+        actions: Option<ActionButtons>,
+    ) {
+        let Some(pos) = input.pointer_inside(canvas) else {
+            return;
+        };
+        let on_buttons = actions.is_some_and(|buttons| buttons.hit(pos).is_some());
+        let can_start_pan =
+            self.interaction.is_idle() || matches!(self.interaction, Interaction::Panning { .. });
+        if on_buttons || self.pressed_action.is_some() || !can_start_pan {
+            return;
+        }
+
+        self.last_canvas_click = None;
+        self.clear_doc_focus(ctx);
+        self.interaction = Interaction::Panning {
+            button: PanButton::Middle,
+            last: pos,
+        };
+    }
+
+    fn handle_action_release(&mut self, ctx: &egui::Context, input: &CanvasInput) {
+        let Some(pressed) = self.pressed_action.take() else {
+            return;
+        };
+        if let Some(pos) = input.release_pos.or(input.pointer)
+            && pressed.rect.contains(pos)
+        {
+            self.trigger_action(ctx, pressed.kind, pressed.node);
+        }
+    }
+
+    fn begin_primary_press(&mut self, canvas: Rect, input: &CanvasInput, pos: Pos2) {
+        if input.space_down {
             self.last_canvas_click = None;
             self.interaction = Interaction::Panning {
                 button: PanButton::Primary,
@@ -663,60 +1014,196 @@ impl TrackApp {
             self.last_canvas_click = None;
             let in_multi = self.selection.len() > 1 && self.selection.contains(&hit_id);
             if !in_multi {
-                self.selection.clear();
-                self.selection.insert(hit_id);
+                self.select_only(hit_id);
                 self.diagram.bring_to_front(hit_id);
             }
-            let origins: Vec<(NodeId, Pos2)> = self
-                .selection
-                .iter()
-                .filter_map(|id| self.diagram.node(*id).map(|node| (*id, node.pos)))
-                .collect();
-            self.caret_epoch = ctx.input(|input| input.time);
-            self.interaction = Interaction::DraggingNodes {
+            self.caret_epoch = input.now;
+            self.interaction = Interaction::DraggingNodes(NodeDrag {
                 press_origin: pos,
-                origins,
+                origins: self.selected_node_origins(),
                 clicked: hit_id,
                 collapse_on_click: in_multi,
                 moved: false,
-            };
+            });
             return;
         }
 
-        let shift = ctx.input(|input| input.modifiers.shift);
-        let base = if shift {
+        let base = if input.shift_down {
             self.selection.clone()
         } else {
             self.selection.clear();
             BTreeSet::new()
         };
-        self.interaction = Interaction::PendingCanvas { start: pos, base };
+        self.interaction = Interaction::PendingCanvas(MarqueeDrag { start: pos, base });
     }
 
-    fn create_node_at_screen(&mut self, canvas: Rect, at: Pos2, now: f64) {
-        let zoom = self.view.zoom;
-        let size_world = vec2(NODE_WIDTH, NODE_MIN_HEIGHT);
-        let size_screen = size_world * zoom;
-        let mut top_left = at - size_screen * 0.5;
+    fn clear_doc_focus(&self, ctx: &egui::Context) {
+        ctx.memory_mut(|memory| memory.surrender_focus(self.doc_editor_id));
+    }
 
-        // Keep a little extra headroom above a freshly created box so the two
-        // floating action buttons always fit above it when it gets selected.
-        let pad_x = 14.0;
-        let pad_top = NODE_TOP_CLEARANCE;
-        let pad_bottom = 14.0;
-        let min_x = canvas.left() + pad_x;
-        let max_x = (canvas.right() - pad_x - size_screen.x).max(min_x);
-        let min_y = canvas.top() + pad_top;
-        let max_y = (canvas.bottom() - pad_bottom - size_screen.y).max(min_y);
-        top_left.x = top_left.x.clamp(min_x, max_x);
-        top_left.y = top_left.y.clamp(min_y, max_y);
+    fn update_interaction(&mut self, canvas: Rect, input: &CanvasInput) {
+        match std::mem::replace(&mut self.interaction, Interaction::Idle) {
+            Interaction::Idle => {}
+            Interaction::PendingCanvas(drag) => {
+                self.advance_pending_canvas(canvas, input, drag);
+            }
+            Interaction::Marquee(drag) => self.advance_marquee(canvas, input, drag),
+            Interaction::DraggingNodes(drag) => self.advance_node_drag(canvas, input, drag),
+            Interaction::DraggingEdge { source, cursor, .. } => {
+                self.advance_edge_drag(canvas, input, source, cursor)
+            }
+            Interaction::Panning { button, last } => self.advance_pan(input, button, last),
+        }
+    }
 
-        let world_pos = self.screen_to_world(canvas, top_left);
-        let id = self.diagram.add_node(world_pos);
-        self.selection.clear();
-        self.selection.insert(id);
-        self.caret_epoch = now;
-        self.interaction = Interaction::None;
+    fn advance_pending_canvas(&mut self, canvas: Rect, input: &CanvasInput, drag: MarqueeDrag) {
+        let current = input.pointer.unwrap_or(drag.start);
+
+        if input.primary_released {
+            let released = input.release_pos.unwrap_or(current);
+            if released.distance(drag.start) >= DRAG_THRESHOLD {
+                self.update_marquee_selection(canvas, drag.start, released, &drag.base);
+            } else if !canvas.contains(released) {
+                self.selection = drag.base;
+            } else {
+                let is_double_click = self.last_canvas_click.is_some_and(|click| {
+                    input.now - click.at <= DOUBLE_CLICK_DELAY
+                        && click.pos.distance(released) <= DOUBLE_CLICK_DISTANCE
+                });
+                if is_double_click {
+                    self.last_canvas_click = None;
+                    self.create_node_at_screen(canvas, drag.start, input.now);
+                } else {
+                    self.last_canvas_click = Some(CanvasClick {
+                        at: input.now,
+                        pos: released,
+                    });
+                    self.selection = drag.base;
+                }
+            }
+        } else if input.primary_down {
+            if current.distance(drag.start) >= DRAG_THRESHOLD {
+                self.last_canvas_click = None;
+                self.update_marquee_selection(canvas, drag.start, current, &drag.base);
+                self.interaction = Interaction::Marquee(drag);
+            } else {
+                self.interaction = Interaction::PendingCanvas(drag);
+            }
+        } else {
+            self.selection = drag.base;
+        }
+    }
+
+    fn advance_marquee(&mut self, canvas: Rect, input: &CanvasInput, drag: MarqueeDrag) {
+        let current = input.pointer.unwrap_or(drag.start);
+        if input.primary_released {
+            let released = input.release_pos.unwrap_or(current);
+            self.update_marquee_selection(canvas, drag.start, released, &drag.base);
+        } else if input.primary_down {
+            self.update_marquee_selection(canvas, drag.start, current, &drag.base);
+            self.interaction = Interaction::Marquee(drag);
+        } else {
+            self.selection = drag.base;
+        }
+    }
+
+    fn advance_node_drag(&mut self, canvas: Rect, input: &CanvasInput, mut drag: NodeDrag) {
+        let current = input.pointer.unwrap_or(drag.press_origin);
+        let delta_screen = current - drag.press_origin;
+        if !drag.moved && delta_screen.length() >= DRAG_THRESHOLD {
+            drag.moved = true;
+        }
+
+        if drag.moved {
+            let delta_world =
+                self.clamp_node_drag_delta(canvas, &drag.origins, delta_screen / self.view.zoom);
+            for (id, origin) in &drag.origins {
+                if let Some(node) = self.diagram.node_mut(*id) {
+                    node.pos = *origin + delta_world;
+                }
+            }
+        }
+
+        let collapse = !drag.moved && drag.collapse_on_click;
+        if input.primary_released {
+            if collapse {
+                self.select_only(drag.clicked);
+            }
+        } else if input.primary_down {
+            self.interaction = Interaction::DraggingNodes(drag);
+        } else if collapse {
+            self.select_only(drag.clicked);
+        }
+    }
+
+    /// Keep dragged boxes below the header so their action buttons always fit above.
+    fn clamp_node_drag_delta(
+        &self,
+        canvas: Rect,
+        origins: &[(NodeId, Pos2)],
+        mut delta: Vec2,
+    ) -> Vec2 {
+        let Some(min_origin_y) = origins.iter().map(|(_, origin)| origin.y).reduce(f32::min) else {
+            return delta;
+        };
+        let clearance_top = self
+            .view
+            .screen_to_world(
+                canvas,
+                pos2(canvas.left(), canvas.top() + NODE_TOP_CLEARANCE),
+            )
+            .y;
+        if min_origin_y < clearance_top - 0.01 {
+            return delta;
+        }
+        let max_upward_delta = clearance_top - min_origin_y;
+        if delta.y < max_upward_delta {
+            delta.y = max_upward_delta;
+        }
+        delta
+    }
+
+    fn advance_edge_drag(
+        &mut self,
+        canvas: Rect,
+        input: &CanvasInput,
+        source: NodeId,
+        cursor: Pos2,
+    ) {
+        let current = if input.primary_released {
+            input.release_pos.or(input.pointer).unwrap_or(cursor)
+        } else {
+            input.pointer.unwrap_or(cursor)
+        };
+
+        if input.primary_released {
+            if let Some(target) = self.valid_edge_target(canvas, current, source) {
+                self.diagram.connect(source, target);
+            }
+        } else if input.primary_down {
+            let hover_target = self.valid_edge_target(canvas, current, source);
+            self.interaction = Interaction::DraggingEdge {
+                source,
+                cursor: current,
+                hover_target,
+            };
+        }
+    }
+
+    fn advance_pan(&mut self, input: &CanvasInput, button: PanButton, mut last: Pos2) {
+        let (down, released) = match button {
+            PanButton::Primary => (input.primary_down, input.primary_released),
+            PanButton::Middle => (input.middle_down, input.middle_released),
+        };
+        if (down || released)
+            && let Some(current) = input.pointer
+        {
+            self.view.pan += current - last;
+            last = current;
+        }
+        if down && !released {
+            self.interaction = Interaction::Panning { button, last };
+        }
     }
 
     fn update_marquee_selection(
@@ -726,7 +1213,7 @@ impl TrackApp {
         current: Pos2,
         base: &BTreeSet<NodeId>,
     ) {
-        let current = clamp_to_rect(current, canvas);
+        let current = canvas::clamp_to_rect(current, canvas);
         let selection_rect = Rect::from_two_pos(start, current);
         let mut next = base.clone();
         for node in &self.diagram.nodes {
@@ -737,174 +1224,37 @@ impl TrackApp {
         self.selection = next;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn update_interaction(
-        &mut self,
-        _ctx: &egui::Context,
-        canvas: Rect,
-        now: f64,
-        pointer: Option<Pos2>,
-        release_pos: Option<Pos2>,
-        primary_down: bool,
-        primary_released: bool,
-        middle_down: bool,
-        middle_released: bool,
-    ) {
-        let interaction = std::mem::replace(&mut self.interaction, Interaction::None);
-        match interaction {
-            Interaction::None => {}
-            Interaction::PendingCanvas { start, base } => {
-                let current = pointer.unwrap_or(start);
-                if primary_released {
-                    let released = release_pos.unwrap_or(current);
-                    if released.distance(start) >= DRAG_THRESHOLD {
-                        self.update_marquee_selection(canvas, start, released, &base);
-                    } else if !canvas.contains(released) {
-                        self.selection = base;
-                    } else {
-                        let is_double = self.last_canvas_click.is_some_and(|(time, pos)| {
-                            now - time <= DOUBLE_CLICK_DELAY
-                                && pos.distance(released) <= DOUBLE_CLICK_DISTANCE
-                        });
-                        if is_double {
-                            self.last_canvas_click = None;
-                            self.create_node_at_screen(canvas, start, now);
-                        } else {
-                            self.last_canvas_click = Some((now, released));
-                            self.selection = base;
-                        }
-                    }
-                } else if primary_down {
-                    if current.distance(start) >= DRAG_THRESHOLD {
-                        self.last_canvas_click = None;
-                        self.update_marquee_selection(canvas, start, current, &base);
-                        self.interaction = Interaction::Marquee { start, base };
-                    } else {
-                        self.interaction = Interaction::PendingCanvas { start, base };
-                    }
-                } else {
-                    self.selection = base;
-                }
-            }
-            Interaction::Marquee { start, base } => {
-                let current = pointer.unwrap_or(start);
-                if primary_released {
-                    let released = release_pos.unwrap_or(current);
-                    self.update_marquee_selection(canvas, start, released, &base);
-                } else if primary_down {
-                    self.update_marquee_selection(canvas, start, current, &base);
-                    self.interaction = Interaction::Marquee { start, base };
-                } else {
-                    self.selection = base;
-                }
-            }
-            Interaction::DraggingNodes {
-                press_origin,
-                origins,
-                clicked,
-                collapse_on_click,
-                moved,
-            } => {
-                let current = pointer.unwrap_or(press_origin);
-                let mut moved = moved;
-                let delta_screen = current - press_origin;
-                if !moved && delta_screen.length() >= DRAG_THRESHOLD {
-                    moved = true;
-                }
-                if moved {
-                    let mut delta_world = delta_screen / self.view.zoom;
-                    // Do not let a dragged box (or group) slide up under the header,
-                    // where the floating action buttons would have no room above it.
-                    if let Some(min_origin_y) =
-                        origins.iter().map(|(_, origin)| origin.y).reduce(f32::min)
-                    {
-                        let clearance_world = self
-                            .screen_to_world(
-                                canvas,
-                                pos2(canvas.left(), canvas.top() + NODE_TOP_CLEARANCE),
-                            )
-                            .y;
-                        if min_origin_y >= clearance_world - 0.01 {
-                            let max_up = clearance_world - min_origin_y;
-                            if delta_world.y < max_up {
-                                delta_world.y = max_up;
-                            }
-                        }
-                    }
-                    for (id, origin) in &origins {
-                        if let Some(node) = self.diagram.node_mut(*id) {
-                            node.pos = *origin + delta_world;
-                        }
-                    }
-                }
+    fn create_node_at_screen(&mut self, canvas: Rect, at: Pos2, now: f64) {
+        let size_screen = vec2(NODE_WIDTH, NODE_MIN_HEIGHT) * self.view.zoom;
+        let mut top_left = at - size_screen * 0.5;
 
-                if primary_released {
-                    if !moved && collapse_on_click {
-                        self.selection.clear();
-                        self.selection.insert(clicked);
-                    }
-                } else if primary_down {
-                    self.interaction = Interaction::DraggingNodes {
-                        press_origin,
-                        origins,
-                        clicked,
-                        collapse_on_click,
-                        moved,
-                    };
-                } else if !moved && collapse_on_click {
-                    self.selection.clear();
-                    self.selection.insert(clicked);
-                }
-            }
-            Interaction::DraggingEdge {
-                source,
-                cursor,
-                hover_target: _,
-            } => {
-                let current = if primary_released {
-                    release_pos.or(pointer).unwrap_or(cursor)
-                } else {
-                    pointer.unwrap_or(cursor)
-                };
+        // Reserve headroom above a new box for its floating action buttons.
+        let pad_x = 14.0;
+        let pad_top = NODE_TOP_CLEARANCE;
+        let pad_bottom = 14.0;
+        let min_x = canvas.left() + pad_x;
+        let max_x = (canvas.right() - pad_x - size_screen.x).max(min_x);
+        let min_y = canvas.top() + pad_top;
+        let max_y = (canvas.bottom() - pad_bottom - size_screen.y).max(min_y);
+        top_left.x = top_left.x.clamp(min_x, max_x);
+        top_left.y = top_left.y.clamp(min_y, max_y);
 
-                if primary_released {
-                    if let Some(target) = self.valid_edge_target(canvas, current, source) {
-                        self.diagram.connect(source, target);
-                    }
-                } else if primary_down {
-                    let hover_target = self.valid_edge_target(canvas, current, source);
-                    self.interaction = Interaction::DraggingEdge {
-                        source,
-                        cursor: current,
-                        hover_target,
-                    };
-                }
-            }
-            Interaction::Panning { button, mut last } => {
-                let (down, released) = match button {
-                    PanButton::Primary => (primary_down, primary_released),
-                    PanButton::Middle => (middle_down, middle_released),
-                };
-                if (down || released)
-                    && let Some(current) = pointer
-                {
-                    self.view.pan += current - last;
-                    last = current;
-                }
-                if down && !released {
-                    self.interaction = Interaction::Panning { button, last };
-                }
-            }
-        }
+        let world_pos = self.view.screen_to_world(canvas, top_left);
+        let id = self.diagram.add_node(world_pos);
+        self.select_only(id);
+        self.caret_epoch = now;
+        self.interaction = Interaction::Idle;
     }
+
+    // -----------------------------------------------------------------------
+    // Actions, deletion & keyboard
+    // -----------------------------------------------------------------------
 
     fn trigger_action(&mut self, ctx: &egui::Context, kind: ActionKind, node: NodeId) {
         match kind {
             ActionKind::Document => {
                 if self.doc_node == Some(node) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(self.doc_editor_id));
-                    self.doc_node = None;
-                    self.doc_focus_pending = false;
+                    self.close_document(ctx);
                 } else {
                     self.doc_node = Some(node);
                     self.doc_focus_pending = true;
@@ -912,8 +1262,7 @@ impl TrackApp {
                 ctx.request_repaint();
             }
             ActionKind::Delete => {
-                let mut ids = BTreeSet::new();
-                ids.insert(node);
+                let ids = BTreeSet::from([node]);
                 self.delete_nodes(ctx, &ids);
             }
         }
@@ -924,20 +1273,18 @@ impl TrackApp {
             return;
         }
         self.selection.retain(|id| !ids.contains(id));
-        if let Some(doc_node) = self.doc_node
-            && ids.contains(&doc_node)
-        {
-            ctx.memory_mut(|memory| memory.surrender_focus(self.doc_editor_id));
-            self.doc_node = None;
-            self.doc_focus_pending = false;
+
+        if self.doc_node.is_some_and(|id| ids.contains(&id)) {
+            self.close_document(ctx);
         }
         if let Interaction::DraggingEdge { source, .. } = self.interaction
             && ids.contains(&source)
         {
-            self.interaction = Interaction::None;
+            self.interaction = Interaction::Idle;
         }
-        if let Some(pressed) = self.pressed_action
-            && ids.contains(&pressed.node)
+        if self
+            .pressed_action
+            .is_some_and(|pressed| ids.contains(&pressed.node))
         {
             self.pressed_action = None;
         }
@@ -945,336 +1292,150 @@ impl TrackApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, now: f64) {
-        let typing_in_doc = self.doc_node.is_some()
-            && (ctx.text_edit_focused()
-                || ctx.memory(|memory| memory.has_focus(self.doc_editor_id)));
-        if typing_in_doc {
+        if self.document_editor_focused(ctx) {
             return;
         }
-
         let events = ctx.input(|input| input.events.clone());
         if events.is_empty() {
             return;
         }
 
-        let escape_pressed = events.iter().any(|event| {
-            matches!(
-                event,
-                Event::Key {
-                    key: Key::Escape,
-                    pressed: true,
-                    ..
-                }
-            )
-        });
-        if escape_pressed {
+        if any_key_pressed(&events, &[Key::Escape]) {
             if matches!(self.interaction, Interaction::DraggingEdge { .. }) {
-                self.interaction = Interaction::None;
+                self.interaction = Interaction::Idle;
                 return;
             }
-            if self.interaction.is_none() {
+            if self.interaction.is_idle() {
                 self.selection.clear();
                 self.pressed_action = None;
                 return;
             }
         }
 
-        if !self.interaction.is_none() {
+        if !self.interaction.is_idle() {
             return;
         }
 
         if self.selection.len() > 1 {
-            let delete_pressed = events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Delete | Key::Backspace,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            if delete_pressed {
+            if any_key_pressed(&events, &[Key::Delete, Key::Backspace]) {
                 let ids = self.selection.clone();
                 self.delete_nodes(ctx, &ids);
             }
             return;
         }
 
-        let Some(&id) = self.selection.iter().next() else {
+        let Some(id) = self.single_selected() else {
             return;
         };
-
         let mut changed = false;
         if let Some(node) = self.diagram.node_mut(id) {
-            for event in &events {
-                match event {
-                    Event::Text(text) => {
-                        let clean = normalize_text(text);
-                        if !clean.is_empty() {
-                            node.content.push_str(&clean);
-                            changed = true;
-                        }
-                    }
-                    Event::Paste(text) => {
-                        let clean = normalize_text(text);
-                        if !clean.is_empty() {
-                            node.content.push_str(&clean);
-                            changed = true;
-                        }
-                    }
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => match key {
-                        Key::Backspace => {
-                            if modifiers.command || modifiers.ctrl {
-                                if !node.content.is_empty() {
-                                    node.content.clear();
-                                    changed = true;
-                                }
-                            } else if node.content.pop().is_some() {
-                                changed = true;
-                            }
-                        }
-                        Key::Enter if !(modifiers.command || modifiers.ctrl) => {
-                            node.content.push('\n');
-                            changed = true;
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
+            changed = apply_label_input(&mut node.content, &events);
         }
-
         if changed {
             self.caret_epoch = now;
         }
     }
 
     // -----------------------------------------------------------------------
-    // Canvas: main UI pass
+    // Canvas painting
     // -----------------------------------------------------------------------
 
-    fn canvas_ui(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let canvas = ui.max_rect();
+    fn paint_canvas(&self, ui: &mut Ui, ctx: &egui::Context, canvas: Rect, input: &CanvasInput) {
         let painter = ui.painter_at(canvas);
+        let doc_focused = self.document_editor_focused(ctx);
+        let pointer_in_canvas = input.pointer_inside(canvas);
 
-        // If the document sidebar just opened, the canvas got narrower. Nudge the
-        // view so that the selected box (which owns the button that was clicked)
-        // remains visible instead of sliding underneath the sidebar.
-        if let Some(previous) = self.last_canvas_rect
-            && canvas.right() < previous.right() - 0.5
-            && self.interaction.is_none()
-            && self.selection.len() == 1
-            && let Some(id) = self.selection.iter().next().copied()
-            && let Some(node) = self.diagram.node(id)
-        {
-            let rect = self.node_screen_rect(canvas, node);
-            let margin = 28.0;
-            let overflow = rect.right() - (canvas.right() - margin);
-            if overflow > 0.0 {
-                self.view.pan.x -= overflow;
-            }
-            let rect = self.node_screen_rect(canvas, node);
-            if rect.left() < canvas.left() + margin {
-                self.view.pan.x += (canvas.left() + margin) - rect.left();
-            }
-        }
-        self.last_canvas_rect = Some(canvas);
-
-        let now = ctx.input(|input| input.time);
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
-        let primary_pressed = ctx.input(|input| input.pointer.primary_pressed());
-        let primary_released = ctx.input(|input| input.pointer.primary_released());
-        let primary_down = ctx.input(|input| input.pointer.primary_down());
-        let press_pos = ctx.input(|input| {
-            if input.pointer.primary_pressed() {
-                input
-                    .pointer
-                    .press_origin()
-                    .or_else(|| input.pointer.latest_pos())
-            } else {
-                None
-            }
-        });
-        let release_pos = ctx.input(|input| {
-            if input.pointer.primary_released() {
-                input.pointer.latest_pos()
-            } else {
-                None
-            }
-        });
-        let middle_pressed = ctx.input(|input| input.pointer.button_pressed(PointerButton::Middle));
-        let middle_down = ctx.input(|input| input.pointer.button_down(PointerButton::Middle));
-        let middle_released =
-            ctx.input(|input| input.pointer.button_released(PointerButton::Middle));
-
-        // Natural trackpad / wheel pan and pinch / modifier-wheel zoom.
-        if self.interaction.is_none()
-            && let Some(pos) = pointer.filter(|pos| canvas.contains(*pos))
-        {
-            let (scroll, zoom_delta) =
-                ctx.input(|input| (input.smooth_scroll_delta, input.zoom_delta()));
-            if (zoom_delta - 1.0).abs() > 0.001 {
-                self.zoom_about(canvas, pos, zoom_delta);
-            }
-            if scroll != Vec2::ZERO {
-                self.view.pan += scroll;
-            }
-        }
-
-        // Command/Ctrl+0 restores the default view.
-        if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::Num0)) {
-            self.view = View::default();
-        }
-
-        self.measure_nodes(&ctx);
-
-        let action_before = self.action_buttons(canvas);
-
-        // --- Primary button press -----------------------------------------
-        if primary_pressed {
-            self.pressed_action = None;
-            if let Some(pos) = press_pos.filter(|pos| canvas.contains(*pos)) {
-                self.clear_doc_focus(&ctx);
-                let mut consumed = false;
-                if let Some(buttons) = action_before
-                    && let Some(kind) = buttons.hit(pos)
-                {
-                    self.last_canvas_click = None;
-                    self.pressed_action = Some(PressedAction {
-                        kind,
-                        node: buttons.node,
-                        rect: buttons.rect_for(kind),
-                    });
-                    self.interaction = Interaction::None;
-                    consumed = true;
-                }
-                if !consumed {
-                    self.begin_primary_press(canvas, &ctx, pos);
-                }
-            } else {
-                self.last_canvas_click = None;
-            }
-        }
-
-        // --- Middle button panning ----------------------------------------
-        if middle_pressed && let Some(pos) = pointer.filter(|pos| canvas.contains(*pos)) {
-            let on_buttons = action_before.is_some_and(|buttons| buttons.hit(pos).is_some());
-            if !on_buttons
-                && self.pressed_action.is_none()
-                && (self.interaction.is_none()
-                    || matches!(self.interaction, Interaction::Panning { .. }))
-            {
-                self.last_canvas_click = None;
-                self.clear_doc_focus(&ctx);
-                self.interaction = Interaction::Panning {
-                    button: PanButton::Middle,
-                    last: pos,
-                };
-            }
-        }
-
-        // --- Action button release ----------------------------------------
-        if primary_released && let Some(pressed) = self.pressed_action.take() {
-            let released = release_pos.or(pointer);
-            if let Some(pos) = released
-                && pressed.rect.contains(pos)
-            {
-                self.trigger_action(&ctx, pressed.kind, pressed.node);
-            }
-        }
-
-        // --- Advance active pointer interaction ---------------------------
-        self.update_interaction(
-            &ctx,
-            canvas,
-            now,
-            pointer,
-            release_pos,
-            primary_down,
-            primary_released,
-            middle_down,
-            middle_released,
-        );
-
-        // --- Keyboard ------------------------------------------------------
-        self.handle_keyboard(&ctx, now);
-
-        // Layout may have changed (new node, edited label, zoom reset, ...).
-        self.measure_nodes(&ctx);
-
-        if let Some(doc_node) = self.doc_node
-            && !self.diagram.has_node(doc_node)
-        {
-            self.doc_node = None;
-            self.doc_focus_pending = false;
-        }
-
-        // --- Final hover / UI state for painting ---------------------------
-        let doc_focused = self.doc_node.is_some()
-            && (ctx.text_edit_focused()
-                || ctx.memory(|memory| memory.has_focus(self.doc_editor_id)));
-
-        let buttons_final = self.action_buttons(canvas);
-        let suppress_actions = matches!(
+        let actions_suppressed = matches!(
             self.interaction,
-            Interaction::Marquee { .. } | Interaction::DraggingEdge { .. }
+            Interaction::Marquee(_) | Interaction::DraggingEdge { .. }
         );
-        let buttons_for_paint = if suppress_actions {
+        let buttons = if actions_suppressed {
             None
         } else {
-            buttons_final
+            self.action_buttons(canvas)
         };
+        let hover = self.resolve_hover(canvas, input, buttons);
 
-        let pointer_in_canvas = pointer.filter(|pos| canvas.contains(*pos));
-        let hovered_action = if self.interaction.is_none() {
-            pointer_in_canvas.and_then(|pos| buttons_for_paint.and_then(|buttons| buttons.hit(pos)))
-        } else {
-            None
-        };
+        self.paint_scene(
+            &painter,
+            ctx,
+            SceneContext {
+                canvas,
+                input,
+                buttons,
+                hover,
+                doc_focused,
+            },
+        );
+        if let Some(buttons) = buttons {
+            self.attach_action_tooltips(ui, buttons);
+        }
+        self.paint_context_hint(&painter, canvas, doc_focused);
+        self.paint_zoom_indicator(&painter, canvas);
 
-        let hovered_node = if self.interaction.is_none() && hovered_action.is_none() {
-            pointer_in_canvas.and_then(|pos| self.node_at_with_port(canvas, pos))
-        } else {
-            None
-        };
-        let hovered_port = if self.interaction.is_none() && hovered_action.is_none() {
-            pointer_in_canvas.and_then(|pos| self.port_hit(canvas, pos))
-        } else {
-            None
-        };
+        if let Some(icon) = self.cursor_icon(input, pointer_in_canvas, hover) {
+            ctx.set_cursor_icon(icon);
+        }
 
-        // --- Paint ---------------------------------------------------------
-        painter.rect_filled(canvas, CornerRadius::ZERO, CANVAS_BG);
-        paint_grid(&painter, canvas, &self.view);
+        // Keep the custom caret blinking while a single box is selected.
+        if self.single_selected().is_some() && !doc_focused && self.interaction.is_idle() {
+            ctx.request_repaint_after(Duration::from_millis(70));
+        }
+    }
+
+    fn resolve_hover(
+        &self,
+        canvas: Rect,
+        input: &CanvasInput,
+        buttons: Option<ActionButtons>,
+    ) -> HoverState {
+        if !self.interaction.is_idle() {
+            return HoverState::default();
+        }
+        let Some(pointer) = input.pointer_inside(canvas) else {
+            return HoverState::default();
+        };
+        if let Some(action) = buttons.and_then(|buttons| buttons.hit(pointer)) {
+            return HoverState {
+                action: Some(action),
+                ..HoverState::default()
+            };
+        }
+        HoverState {
+            action: None,
+            node: self.node_at_with_port(canvas, pointer),
+            port: self.port_hit(canvas, pointer),
+        }
+    }
+
+    fn paint_scene(&self, painter: &Painter, ctx: &egui::Context, scene: SceneContext<'_>) {
+        let SceneContext {
+            canvas,
+            input,
+            buttons,
+            hover,
+            doc_focused,
+        } = scene;
+
+        painter.rect_filled(canvas, CornerRadius::ZERO, BLACK);
+        canvas::paint_grid(painter, canvas, self.view.pan, self.view.zoom);
 
         if self.diagram.nodes.is_empty() {
-            paint_empty_state(&painter, canvas);
+            canvas::paint_empty_state(painter, canvas);
         }
 
-        // The rubber-band sits under the boxes so selected cards stay crisp.
-        if let Interaction::Marquee { start, .. } = &self.interaction {
-            let current = clamp_to_rect(pointer.unwrap_or(*start), canvas);
-            let rect = Rect::from_two_pos(*start, current);
-            if rect.width() > 0.5 || rect.height() > 0.5 {
-                painter.rect(
-                    rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x00, 14),
-                    Stroke::new(1.5, ACCENT),
-                    StrokeKind::Inside,
-                );
-            }
-        }
-
-        self.paint_edges(&painter, canvas);
-        self.paint_nodes(&painter, &ctx, canvas, now, hovered_node, doc_focused);
+        self.paint_marquee(painter, canvas, input.pointer);
+        self.paint_edges(painter, canvas);
+        self.paint_nodes(
+            painter,
+            ctx,
+            canvas,
+            NodePaintState {
+                now: input.now,
+                hovered_node: hover.node,
+                doc_focused,
+            },
+        );
 
         if let Interaction::DraggingEdge {
             source,
@@ -1282,79 +1443,32 @@ impl TrackApp {
             hover_target,
         } = &self.interaction
         {
-            self.paint_edge_preview(&painter, canvas, *source, *cursor, *hover_target);
+            self.paint_edge_preview(painter, canvas, *source, *cursor, *hover_target);
         }
 
-        self.paint_ports(&painter, &ctx, canvas, hovered_node, hovered_port);
-        if let Some(buttons) = buttons_for_paint {
-            self.paint_action_buttons(&painter, buttons, hovered_action);
-
-            // Lightweight hover hints for the two icon-only buttons.
-            for kind in [ActionKind::Document, ActionKind::Delete] {
-                let tip = match kind {
-                    ActionKind::Document => {
-                        if self.doc_node == Some(buttons.node) {
-                            "Close document"
-                        } else {
-                            "Open document"
-                        }
-                    }
-                    ActionKind::Delete => "Delete box",
-                };
-                let key = match kind {
-                    ActionKind::Document => 0_u8,
-                    ActionKind::Delete => 1_u8,
-                };
-                ui.interact(
-                    buttons.rect_for(kind),
-                    Id::unique(("track_action_tip", buttons.node, key)),
-                    Sense::hover(),
-                )
-                .on_hover_text(tip);
-            }
-        }
-
-        self.paint_context_hint(&painter, canvas, doc_focused);
-        self.paint_zoom_indicator(&painter, canvas);
-
-        // --- Cursor --------------------------------------------------------
-        match &self.interaction {
-            Interaction::DraggingNodes { .. } | Interaction::Panning { .. } => {
-                ctx.set_cursor_icon(CursorIcon::Grabbing);
-            }
-            Interaction::DraggingEdge { .. } | Interaction::Marquee { .. } => {
-                ctx.set_cursor_icon(CursorIcon::Crosshair);
-            }
-            Interaction::PendingCanvas { .. } => {
-                ctx.set_cursor_icon(CursorIcon::Default);
-            }
-            Interaction::None => {
-                if pointer_in_canvas.is_some() {
-                    let icon = if self.pressed_action.is_some() || hovered_action.is_some() {
-                        CursorIcon::PointingHand
-                    } else if ctx.input(|input| input.key_down(Key::Space)) {
-                        CursorIcon::Grab
-                    } else if hovered_port.is_some() {
-                        CursorIcon::Crosshair
-                    } else if hovered_node.is_some() {
-                        CursorIcon::Grab
-                    } else {
-                        CursorIcon::Default
-                    };
-                    ctx.set_cursor_icon(icon);
-                }
-            }
-        }
-
-        // Keep the custom caret (and hover animations) alive.
-        if self.selection.len() == 1 && !doc_focused && self.interaction.is_none() {
-            ctx.request_repaint_after(Duration::from_millis(70));
+        self.paint_ports(painter, ctx, canvas, hover.node, hover.port);
+        if let Some(buttons) = buttons {
+            self.paint_action_buttons(painter, buttons, hover.action);
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Canvas: painting
-    // -----------------------------------------------------------------------
+    fn paint_marquee(&self, painter: &Painter, canvas: Rect, pointer: Option<Pos2>) {
+        let Interaction::Marquee(drag) = &self.interaction else {
+            return;
+        };
+        let current = canvas::clamp_to_rect(pointer.unwrap_or(drag.start), canvas);
+        let rect = Rect::from_two_pos(drag.start, current);
+        if rect.width() <= 0.5 && rect.height() <= 0.5 {
+            return;
+        }
+        painter.rect(
+            rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x00, 24),
+            Stroke::new(1.5, ACCENT),
+            StrokeKind::Inside,
+        );
+    }
 
     fn paint_edges(&self, painter: &Painter, canvas: Rect) {
         let zoom = self.view.zoom;
@@ -1365,15 +1479,16 @@ impl TrackApp {
             else {
                 continue;
             };
-            let from_rect = self.node_screen_rect(canvas, from);
-            let to_rect = self.node_screen_rect(canvas, to);
-            let path = edge_path(from_rect, to_rect);
+            let path = canvas::edge_path(
+                self.node_screen_rect(canvas, from),
+                self.node_screen_rect(canvas, to),
+            );
             if !path.bounds().expand(24.0).intersects(canvas) {
                 continue;
             }
 
             let active = self.selection.contains(&edge.from) || self.selection.contains(&edge.to);
-            let color = if active { EDGE_ACTIVE } else { EDGE };
+            let color = if active { ACCENT } else { WHITE };
             let width = if active {
                 (2.05 * zoom.sqrt()).clamp(1.6, 2.35)
             } else {
@@ -1384,20 +1499,22 @@ impl TrackApp {
             } else {
                 (9.4 * arrow_scale, 4.2 * arrow_scale)
             };
-            paint_edge_path(painter, &path, color, width, arrow_len, arrow_half, false);
+            canvas::paint_edge_path(painter, &path, color, width, arrow_len, arrow_half, false);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_nodes(
         &self,
         painter: &Painter,
         ctx: &egui::Context,
         canvas: Rect,
-        now: f64,
-        hovered_node: Option<NodeId>,
-        doc_focused: bool,
+        state: NodePaintState,
     ) {
+        let NodePaintState {
+            now,
+            hovered_node,
+            doc_focused,
+        } = state;
         let zoom = self.view.zoom;
         let single_selection = self.selection.len() == 1;
         let target_id = match &self.interaction {
@@ -1418,28 +1535,25 @@ impl TrackApp {
             let is_target = target_id == Some(id);
             let doc_open = self.doc_node == Some(id);
 
-            let fill = if is_target { ACCENT_TINT } else { SURFACE };
             let border = if selected || is_target {
                 Stroke::new(2.0, ACCENT)
             } else if hovered {
-                Stroke::new(2.0, INK)
+                Stroke::new(2.0, WHITE)
             } else {
-                Stroke::new(1.5, INK)
+                Stroke::new(1.5, WHITE)
             };
-            painter.rect(rect, CornerRadius::ZERO, fill, border, StrokeKind::Inside);
+            painter.rect(rect, CornerRadius::ZERO, BLACK, border, StrokeKind::Inside);
 
-            // Technical corner brackets mark the primary selection / drop target.
             if is_single || is_target {
-                paint_corner_brackets(painter, rect.expand(6.0), 9.0, 1.6, ACCENT);
+                canvas::paint_corner_brackets(painter, rect.expand(6.0), 9.0, 1.6, ACCENT);
             }
 
-            // Small monospaced index just above the top-left corner.
             let index_color = if selected || is_target {
                 ACCENT
             } else if hovered {
-                INK
+                WHITE
             } else {
-                MUTED
+                TEXT_MUTED
             };
             theme::paint_label(
                 painter,
@@ -1450,8 +1564,12 @@ impl TrackApp {
                 0.8,
             );
 
-            let layout = layout_node_text(ctx, node, doc_open, zoom);
-            let text_color = if layout.placeholder { FAINT } else { INK };
+            let layout = canvas::layout_node_text(ctx, node, doc_open, zoom);
+            let text_color = if layout.placeholder {
+                TEXT_FAINT
+            } else {
+                WHITE
+            };
             let text_origin = rect.min + layout.origin;
             painter.galley(text_origin, layout.galley.clone(), text_color);
 
@@ -1462,33 +1580,42 @@ impl TrackApp {
                     painter,
                     icon_center,
                     icon_size,
-                    if doc_open { ACCENT } else { MUTED },
+                    if doc_open { ACCENT } else { TEXT_MUTED },
                 );
             }
 
-            let editing_here = is_single && !doc_focused && self.interaction.is_none();
-            if editing_here && caret_visible(now, self.caret_epoch) {
-                let cursor_rect = if layout.placeholder {
-                    Rect::from_min_size(Pos2::ZERO, layout.galley.size())
-                } else {
-                    layout
-                        .galley
-                        .pos_from_cursor(CCursor::end_of_str(&node.content))
-                };
-                let caret_x = text_origin.x + cursor_rect.min.x;
-                let caret_top = text_origin.y + cursor_rect.min.y + 3.0 * zoom;
-                let caret_bottom = text_origin.y + cursor_rect.max.y - 3.0 * zoom;
-                let caret_width = (1.9 * zoom.sqrt()).clamp(1.3, 2.3);
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(caret_x, caret_top),
-                        pos2(caret_x + caret_width, caret_bottom),
-                    ),
-                    CornerRadius::ZERO,
-                    ACCENT,
-                );
+            let editing_here = is_single && !doc_focused && self.interaction.is_idle();
+            if editing_here && canvas::caret_visible(now, self.caret_epoch) {
+                self.paint_caret(painter, node, &layout, text_origin, zoom);
             }
         }
+    }
+
+    fn paint_caret(
+        &self,
+        painter: &Painter,
+        node: &Node,
+        layout: &canvas::NodeTextLayout,
+        text_origin: Pos2,
+        zoom: f32,
+    ) {
+        let cursor_rect = if layout.placeholder {
+            Rect::from_min_size(Pos2::ZERO, layout.galley.size())
+        } else {
+            layout
+                .galley
+                .pos_from_cursor(CCursor::end_of_str(&node.content))
+        };
+        let x = text_origin.x + cursor_rect.min.x;
+        let top = text_origin.y + cursor_rect.min.y + 3.0 * zoom;
+        let bottom = text_origin.y + cursor_rect.max.y - 3.0 * zoom;
+        let width = (1.9 * zoom.sqrt()).clamp(1.3, 2.3);
+
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x, top), pos2(x + width, bottom)),
+            CornerRadius::ZERO,
+            ACCENT,
+        );
     }
 
     fn paint_edge_preview(
@@ -1503,23 +1630,22 @@ impl TrackApp {
             return;
         };
         let source_rect = self.node_screen_rect(canvas, source_node);
-        let zoom = self.view.zoom;
 
         let (path, dashed) = if let Some(target) = hover_target {
             let Some(target_node) = self.diagram.node(target) else {
                 return;
             };
             let target_rect = self.node_screen_rect(canvas, target_node);
-            (edge_path(source_rect, target_rect), false)
+            (canvas::edge_path(source_rect, target_rect), false)
         } else {
-            match preview_path(source_rect, cursor) {
+            match canvas::preview_path(source_rect, cursor) {
                 Some(path) => (path, true),
                 None => return,
             }
         };
 
-        let scale = zoom.clamp(0.72, 1.25);
-        paint_edge_path(
+        let scale = self.view.zoom.clamp(0.72, 1.25);
+        canvas::paint_edge_path(
             painter,
             &path,
             ACCENT,
@@ -1544,40 +1670,32 @@ impl TrackApp {
                 &self.interaction,
                 Interaction::DraggingEdge { source, .. } if *source == id
             );
-            let visible = active || (self.interaction.is_none() && hovered_node == Some(id));
-            let t = ctx.animate_bool_with_time(
+            let visible = active || (self.interaction.is_idle() && hovered_node == Some(id));
+            let alpha = ctx.animate_bool_with_time(
                 Id::unique(("track_port_visibility", id)),
                 visible,
                 0.10,
             );
-            if t <= 0.015 {
+            if alpha <= 0.015 {
                 continue;
             }
 
-            let rect = self.node_screen_rect(canvas, node);
-            let center = rect.right_center();
+            let center = self.node_screen_rect(canvas, node).right_center();
             let hot = active || hovered_port == Some(id);
-            let ease = 1.0 - (1.0 - t).powi(3);
+            let ease = 1.0 - (1.0 - alpha).powi(3);
             let radius = 7.5 * (0.6 + 0.4 * ease);
 
             if hot {
                 painter.circle_stroke(center, radius + 4.2 * ease, Stroke::new(1.2, ACCENT));
             }
-
             painter.circle(
                 center,
                 radius,
-                if hot { INK } else { ACCENT },
-                Stroke::new((1.6 * ease).max(1.0), INK),
+                if hot { WHITE } else { ACCENT },
+                Stroke::new((1.6 * ease).max(1.0), WHITE),
             );
             if ease > 0.35 {
-                theme::paint_plus_icon(
-                    painter,
-                    center,
-                    6.6 * ease,
-                    if hot { ACCENT } else { Color32::WHITE },
-                    1.8,
-                );
+                theme::paint_plus_icon(painter, center, 6.6 * ease, BLACK, 1.8);
             }
         }
     }
@@ -1593,48 +1711,46 @@ impl TrackApp {
             .filter(|pressed| pressed.node == buttons.node)
             .map(|pressed| pressed.kind);
 
-        for kind in [ActionKind::Document, ActionKind::Delete] {
+        for kind in ActionKind::ALL {
             let rect = buttons.rect_for(kind);
-            let center = rect.center();
-            let hovered = hovered_action == Some(kind);
-            let pressed = pressed_kind == Some(kind);
+            let inverted = hovered_action == Some(kind) || pressed_kind == Some(kind);
             let doc_active = kind == ActionKind::Document && self.doc_node == Some(buttons.node);
-            let is_delete = kind == ActionKind::Delete;
 
-            let (fill, border, icon_color) = if is_delete {
-                if hovered || pressed {
-                    (INK, INK, ACCENT)
-                } else {
-                    (SURFACE, INK, INK)
-                }
+            let (fill, icon_color) = if inverted {
+                (WHITE, BLACK)
             } else if doc_active {
-                if hovered || pressed {
-                    (INK, INK, ACCENT)
-                } else {
-                    (ACCENT, INK, INK)
-                }
-            } else if hovered || pressed {
-                (INK, INK, Color32::WHITE)
+                (ACCENT, BLACK)
             } else {
-                (SURFACE, INK, INK)
+                (BLACK, WHITE)
             };
 
             painter.rect(
                 rect,
                 CornerRadius::ZERO,
                 fill,
-                Stroke::new(1.5, border),
+                Stroke::new(1.5, WHITE),
                 StrokeKind::Inside,
             );
-
             match kind {
                 ActionKind::Document => {
-                    theme::paint_doc_icon(painter, center, 16.0, icon_color);
+                    theme::paint_doc_icon(painter, rect.center(), 16.0, icon_color);
                 }
                 ActionKind::Delete => {
-                    theme::paint_x_icon(painter, center, 13.0, icon_color);
+                    theme::paint_x_icon(painter, rect.center(), 13.0, icon_color);
                 }
             }
+        }
+    }
+
+    fn attach_action_tooltips(&self, ui: &mut Ui, buttons: ActionButtons) {
+        let doc_open = self.doc_node == Some(buttons.node);
+        for kind in ActionKind::ALL {
+            ui.interact(
+                buttons.rect_for(kind),
+                Id::unique(("track_action_tip", buttons.node, kind)),
+                Sense::hover(),
+            )
+            .on_hover_text(kind.tooltip(doc_open));
         }
     }
 
@@ -1651,16 +1767,14 @@ impl TrackApp {
         } else {
             None
         };
-
         let Some(text) = hint else {
             return;
         };
 
-        let font = theme::font_mono_medium(10.5);
         let galley = painter.layout_job(theme::text_job(
             &text,
-            font,
-            Color32::WHITE,
+            theme::font_mono_medium(10.5),
+            BLACK,
             f32::INFINITY,
             None,
             0.4,
@@ -1668,10 +1782,10 @@ impl TrackApp {
         ));
         let height = 32.0;
         let pad_left = 10.0;
-        let icon_size = 8.0;
-        let icon_gap = 9.0;
+        let marker_size = 8.0;
+        let marker_gap = 9.0;
         let pad_right = 12.0;
-        let width = pad_left + icon_size + icon_gap + galley.size().x + pad_right;
+        let width = pad_left + marker_size + marker_gap + galley.size().x + pad_right;
         let bar = Rect::from_min_size(
             pos2(canvas.left() + 20.0, canvas.bottom() - 20.0 - height),
             vec2(width, height),
@@ -1680,25 +1794,25 @@ impl TrackApp {
         painter.rect(
             bar,
             CornerRadius::ZERO,
-            INK,
-            Stroke::new(1.0, INK),
+            WHITE,
+            Stroke::new(1.0, WHITE),
             StrokeKind::Inside,
         );
         painter.rect_filled(
             Rect::from_min_size(
-                pos2(bar.left() + pad_left, bar.center().y - icon_size * 0.5),
-                vec2(icon_size, icon_size),
+                pos2(bar.left() + pad_left, bar.center().y - marker_size * 0.5),
+                vec2(marker_size, marker_size),
             ),
             CornerRadius::ZERO,
             ACCENT,
         );
         painter.galley(
             pos2(
-                bar.left() + pad_left + icon_size + icon_gap,
+                bar.left() + pad_left + marker_size + marker_gap,
                 bar.center().y - galley.size().y * 0.5,
             ),
             galley,
-            Color32::WHITE,
+            BLACK,
         );
     }
 
@@ -1710,7 +1824,7 @@ impl TrackApp {
         let galley = painter.layout_job(theme::text_job(
             &label,
             theme::font_mono_medium(10.0),
-            Color32::WHITE,
+            BLACK,
             f32::INFINITY,
             None,
             0.4,
@@ -1725,11 +1839,12 @@ impl TrackApp {
             ),
             vec2(width, height),
         );
+
         painter.rect(
             bar,
             CornerRadius::ZERO,
-            INK,
-            Stroke::new(1.0, INK),
+            WHITE,
+            Stroke::new(1.0, WHITE),
             StrokeKind::Inside,
         );
         painter.galley(
@@ -1738,8 +1853,39 @@ impl TrackApp {
                 bar.center().y - galley.size().y * 0.5,
             ),
             galley,
-            Color32::WHITE,
+            BLACK,
         );
+    }
+
+    fn cursor_icon(
+        &self,
+        input: &CanvasInput,
+        pointer_in_canvas: Option<Pos2>,
+        hover: HoverState,
+    ) -> Option<CursorIcon> {
+        match &self.interaction {
+            Interaction::DraggingNodes(_) | Interaction::Panning { .. } => {
+                Some(CursorIcon::Grabbing)
+            }
+            Interaction::DraggingEdge { .. } | Interaction::Marquee(_) => {
+                Some(CursorIcon::Crosshair)
+            }
+            Interaction::PendingCanvas(_) => Some(CursorIcon::Default),
+            Interaction::Idle => {
+                pointer_in_canvas?;
+                Some(if self.pressed_action.is_some() || hover.action.is_some() {
+                    CursorIcon::PointingHand
+                } else if input.space_down {
+                    CursorIcon::Grab
+                } else if hover.port.is_some() {
+                    CursorIcon::Crosshair
+                } else if hover.node.is_some() {
+                    CursorIcon::Grab
+                } else {
+                    CursorIcon::Default
+                })
+            }
+        }
     }
 }
 
@@ -1749,115 +1895,61 @@ impl eframe::App for TrackApp {
     }
 }
 
-impl TrackApp {
-    /// Build the whole application UI into the given root `Ui`.
-    pub(crate) fn show(&mut self, ui: &mut Ui) {
-        if let Some(doc_node) = self.doc_node
-            && !self.diagram.has_node(doc_node)
-        {
-            self.doc_node = None;
-            self.doc_focus_pending = false;
-        }
-
-        egui::Panel::top("track_header")
-            .exact_size(TOPBAR_HEIGHT)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::NONE)
-            .show(ui, |ui| self.top_bar(ui));
-
-        if self.doc_node.is_some() {
-            egui::Panel::right("track_document_panel")
-                .exact_size(DOC_PANEL_WIDTH)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(Frame::NONE)
-                .show(ui, |ui| self.document_panel(ui));
-        }
-
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            self.canvas_ui(ui);
-        });
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Node text layout
+// Pure helpers
 // ---------------------------------------------------------------------------
 
-struct NodeTextLayout {
-    galley: Arc<egui::Galley>,
-    origin: Vec2,
-    desired_height: f32,
-    placeholder: bool,
-    has_note: bool,
+fn any_key_pressed(events: &[Event], keys: &[Key]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Key { key, pressed: true, .. } if keys.contains(key)
+        )
+    })
 }
 
-fn layout_node_text(ctx: &egui::Context, node: &Node, doc_open: bool, zoom: f32) -> NodeTextLayout {
-    let placeholder = node.content.is_empty();
-    let has_note = !node.note.is_empty() || doc_open;
-    let (text, font, color) = if placeholder {
-        (
-            "Untitled",
-            theme::font_regular(CONTENT_FONT_SIZE * zoom),
-            FAINT,
-        )
-    } else {
-        (
-            node.content.as_str(),
-            theme::font_medium(CONTENT_FONT_SIZE * zoom),
-            INK,
-        )
-    };
-
-    let wrap_width = (NODE_WIDTH - 2.0 * NODE_PAD_X) * zoom;
-    let job = theme::text_job(
-        text,
-        font,
-        color,
-        wrap_width,
-        Some(CONTENT_LINE_HEIGHT * zoom),
-        0.0,
-        0,
-    );
-    let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
-    let galley_height = galley.size().y;
-
-    let top = NODE_PAD_TOP * zoom;
-    // A single line of text sits well above the document badge in the corner, so
-    // only multi-line labels need extra bottom room for it. This keeps the label
-    // completely still when an empty document is opened on a simple box.
-    let note_needs_reserve = has_note && galley_height > CONTENT_LINE_HEIGHT * zoom * 1.4;
-    let bottom = (NODE_PAD_BOTTOM
-        + if note_needs_reserve {
-            NODE_NOTE_RESERVE
-        } else {
-            0.0
-        })
-        * zoom;
-    let desired_height = (galley_height + top + bottom).max(NODE_MIN_HEIGHT * zoom);
-    let available = desired_height - top - bottom;
-    let origin = vec2(
-        NODE_PAD_X * zoom,
-        top + ((available - galley_height).max(0.0)) * 0.5,
-    );
-
-    NodeTextLayout {
-        galley,
-        origin,
-        desired_height,
-        placeholder,
-        has_note,
+/// Apply text-editing events to a single selected box label.
+/// Returns `true` when the label changed.
+fn apply_label_input(content: &mut String, events: &[Event]) -> bool {
+    let mut changed = false;
+    for event in events {
+        match event {
+            Event::Text(text) | Event::Paste(text) => {
+                let clean = normalize_text(text);
+                if !clean.is_empty() {
+                    content.push_str(&clean);
+                    changed = true;
+                }
+            }
+            Event::Key {
+                key: Key::Backspace,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let whole_label = modifiers.command || modifiers.ctrl;
+                if whole_label {
+                    if !content.is_empty() {
+                        content.clear();
+                        changed = true;
+                    }
+                } else if content.pop().is_some() {
+                    changed = true;
+                }
+            }
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } if !(modifiers.command || modifiers.ctrl) => {
+                content.push('\n');
+                changed = true;
+            }
+            _ => {}
+        }
     }
-}
-
-fn caret_visible(now: f64, epoch: f64) -> bool {
-    let elapsed = (now - epoch).max(0.0);
-    if elapsed < 0.55 {
-        return true;
-    }
-    let phase = (elapsed - 0.55) % 1.05;
-    phase < 0.52
+    changed
 }
 
 fn normalize_text(text: &str) -> String {
@@ -1869,890 +1961,5 @@ fn normalize_text(text: &str) -> String {
         .collect()
 }
 
-fn clamp_to_rect(pos: Pos2, rect: Rect) -> Pos2 {
-    pos2(
-        pos.x.clamp(rect.left(), rect.right()),
-        pos.y.clamp(rect.top(), rect.bottom()),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Orthogonal wireframe edges
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct EdgePath {
-    points: Vec<Pos2>,
-}
-
-impl EdgePath {
-    fn bounds(&self) -> Rect {
-        let Some(&first) = self.points.first() else {
-            return Rect::NOTHING;
-        };
-        let mut bounds = Rect::from_min_max(first, first);
-        for &point in self.points.iter().skip(1) {
-            bounds = bounds.union(Rect::from_min_max(point, point));
-        }
-        bounds
-    }
-
-    fn end_dir(&self) -> Vec2 {
-        if self.points.len() < 2 {
-            return vec2(1.0, 0.0);
-        }
-        let tip = self.points[self.points.len() - 1];
-        for &previous in self.points[..self.points.len() - 1].iter().rev() {
-            let delta = tip - previous;
-            let length = delta.length();
-            if length > 1e-3 {
-                return delta / length;
-            }
-        }
-        vec2(1.0, 0.0)
-    }
-
-    fn trimmed_end(&self, amount: f32) -> Vec<Pos2> {
-        let mut points = self.points.clone();
-        if points.len() < 2 {
-            return points;
-        }
-        let last_index = points.len() - 1;
-        let tip = points[last_index];
-        let previous = points[last_index - 1];
-        let delta = tip - previous;
-        let length = delta.length();
-        if length > 1e-3 {
-            let dir = delta / length;
-            points[last_index] = tip - dir * amount.min(length * 0.82);
-        } else {
-            points.pop();
-        }
-        points
-    }
-}
-
-/// Collapse duplicate and collinear points so every path is a clean run of
-/// horizontal and vertical segments.
-fn simplify_edge_path(points: Vec<Pos2>) -> EdgePath {
-    let mut deduped: Vec<Pos2> = Vec::with_capacity(points.len());
-    for point in points {
-        if deduped
-            .last()
-            .is_none_or(|last: &Pos2| last.distance(point) > 0.4)
-        {
-            deduped.push(point);
-        }
-    }
-
-    let mut simplified: Vec<Pos2> = Vec::with_capacity(deduped.len());
-    for point in deduped {
-        while simplified.len() >= 2 {
-            let a = simplified[simplified.len() - 2];
-            let b = simplified[simplified.len() - 1];
-            let same_x = (a.x - b.x).abs() < 0.01 && (b.x - point.x).abs() < 0.01;
-            let same_y = (a.y - b.y).abs() < 0.01 && (b.y - point.y).abs() < 0.01;
-            if same_x || same_y {
-                simplified.pop();
-            } else {
-                break;
-            }
-        }
-        simplified.push(point);
-    }
-
-    EdgePath { points: simplified }
-}
-
-fn edge_path(source: Rect, target: Rect) -> EdgePath {
-    let source_center = source.center();
-    let target_center = target.center();
-    let dx = target_center.x - source_center.x;
-    let dy = target_center.y - source_center.y;
-
-    if dx.abs() >= dy.abs() * 0.85 {
-        let (start, end) = if dx >= 0.0 {
-            (
-                pos2(source.right(), source_center.y),
-                pos2(target.left(), target_center.y),
-            )
-        } else {
-            (
-                pos2(source.left(), source_center.y),
-                pos2(target.right(), target_center.y),
-            )
-        };
-        let mid_x = (start.x + end.x) * 0.5;
-        simplify_edge_path(vec![start, pos2(mid_x, start.y), pos2(mid_x, end.y), end])
-    } else {
-        let (start, end) = if dy >= 0.0 {
-            (
-                pos2(source_center.x, source.bottom()),
-                pos2(target_center.x, target.top()),
-            )
-        } else {
-            (
-                pos2(source_center.x, source.top()),
-                pos2(target_center.x, target.bottom()),
-            )
-        };
-        let mid_y = (start.y + end.y) * 0.5;
-        simplify_edge_path(vec![start, pos2(start.x, mid_y), pos2(end.x, mid_y), end])
-    }
-}
-
-fn preview_path(source: Rect, cursor: Pos2) -> Option<EdgePath> {
-    let start = pos2(source.right(), source.center().y);
-    let delta = cursor - start;
-    if delta.length() < 8.0 {
-        return None;
-    }
-
-    let path = if delta.x >= 0.0 && delta.x.abs() >= delta.y.abs() * 0.85 {
-        let mid_x = start.x + delta.x * 0.5;
-        vec![start, pos2(mid_x, start.y), pos2(mid_x, cursor.y), cursor]
-    } else {
-        let stub = 26.0;
-        vec![
-            start,
-            pos2(start.x + stub, start.y),
-            pos2(start.x + stub, cursor.y),
-            cursor,
-        ]
-    };
-    Some(simplify_edge_path(path))
-}
-
-fn paint_edge_path(
-    painter: &Painter,
-    path: &EdgePath,
-    color: Color32,
-    width: f32,
-    arrow_len: f32,
-    arrow_half: f32,
-    dashed: bool,
-) {
-    if path.points.len() < 2 {
-        return;
-    }
-    let dir = path.end_dir();
-    let normal = vec2(-dir.y, dir.x);
-    let tip = path.points[path.points.len() - 1];
-
-    let stroke_points = path.trimmed_end(arrow_len * 0.72);
-    if dashed {
-        for segment in stroke_points.windows(2) {
-            paint_dashed_segment(painter, segment[0], segment[1], color, width);
-        }
-    } else if stroke_points.len() >= 2 {
-        painter.add(egui::Shape::line(stroke_points, Stroke::new(width, color)));
-    }
-
-    let base = tip - dir * arrow_len;
-    painter.add(egui::Shape::convex_polygon(
-        vec![tip, base + normal * arrow_half, base - normal * arrow_half],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-fn paint_dashed_segment(painter: &Painter, from: Pos2, to: Pos2, color: Color32, width: f32) {
-    let delta = to - from;
-    let length = delta.length();
-    if length < 1e-3 {
-        return;
-    }
-    let dir = delta / length;
-    let dash = 6.0;
-    let gap = 4.5;
-    let mut cursor = 0.0;
-    while cursor < length {
-        let end = (cursor + dash).min(length);
-        painter.line_segment(
-            [from + dir * cursor, from + dir * end],
-            Stroke::new(width, color),
-        );
-        cursor += dash + gap;
-    }
-}
-
-/// L-shaped registration brackets at the four corners of `rect`.
-fn paint_corner_brackets(painter: &Painter, rect: Rect, length: f32, width: f32, color: Color32) {
-    let stroke = Stroke::new(width, color);
-    let l = rect.left();
-    let r = rect.right();
-    let t = rect.top();
-    let b = rect.bottom();
-
-    for (corner, horizontal, vertical) in [
-        (pos2(l, t), pos2(l + length, t), pos2(l, t + length)),
-        (pos2(r, t), pos2(r - length, t), pos2(r, t + length)),
-        (pos2(l, b), pos2(l + length, b), pos2(l, b - length)),
-        (pos2(r, b), pos2(r - length, b), pos2(r, b - length)),
-    ] {
-        painter.line_segment([corner, horizontal], stroke);
-        painter.line_segment([corner, vertical], stroke);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Background, empty state, factory helpers
-// ---------------------------------------------------------------------------
-
-fn paint_grid(painter: &Painter, canvas: Rect, view: &View) {
-    let mut spacing = GRID_SPACING * view.zoom;
-    while spacing < 20.0 {
-        spacing *= 2.0;
-    }
-    let origin = canvas.min + view.pan;
-    let first_kx = ((canvas.left() - origin.x) / spacing).ceil() as i64;
-    let last_kx = ((canvas.right() - origin.x) / spacing).floor() as i64;
-    let first_ky = ((canvas.top() - origin.y) / spacing).ceil() as i64;
-    let last_ky = ((canvas.bottom() - origin.y) / spacing).floor() as i64;
-
-    for ky in first_ky..=last_ky {
-        for kx in first_kx..=last_kx {
-            let point = origin + vec2(kx as f32 * spacing, ky as f32 * spacing);
-            let major = kx.rem_euclid(4) == 0 && ky.rem_euclid(4) == 0;
-            let arm = if major { 4.2 } else { 2.4 };
-            let color = if major { GRID_MAJOR } else { GRID_MINOR };
-            let stroke = Stroke::new(if major { 1.25 } else { 1.0 }, color);
-            painter.line_segment([point - vec2(arm, 0.0), point + vec2(arm, 0.0)], stroke);
-            painter.line_segment([point - vec2(0.0, arm), point + vec2(0.0, arm)], stroke);
-        }
-    }
-}
-
-fn paint_empty_state(painter: &Painter, canvas: Rect) {
-    let center_x = canvas.center().x;
-    let top = canvas.center().y - 110.0;
-    let origin = pos2(center_x, top + 62.0);
-
-    let a = Rect::from_min_size(origin + vec2(-170.0, -2.0), vec2(124.0, 68.0));
-    let b = Rect::from_min_size(origin + vec2(46.0, -56.0), vec2(124.0, 68.0));
-    let frame = Rect::from_min_max(origin + vec2(-194.0, -80.0), origin + vec2(194.0, 86.0));
-
-    // Registration frame with corner brackets and center ticks.
-    paint_corner_brackets(painter, frame, 10.0, 1.25, GRID_MAJOR);
-    for point in [origin + vec2(0.0, -80.0), origin + vec2(0.0, 86.0)] {
-        let stroke = Stroke::new(1.0, GRID_MAJOR);
-        painter.line_segment([point - vec2(4.0, 0.0), point + vec2(4.0, 0.0)], stroke);
-        painter.line_segment([point - vec2(0.0, 4.0), point + vec2(0.0, 4.0)], stroke);
-    }
-
-    // Two wireframe boxes
-    painter.rect(
-        a,
-        CornerRadius::ZERO,
-        SURFACE,
-        Stroke::new(1.5, INK),
-        StrokeKind::Inside,
-    );
-    painter.rect(
-        b,
-        CornerRadius::ZERO,
-        SURFACE,
-        Stroke::new(1.5, INK),
-        StrokeKind::Inside,
-    );
-    theme::paint_label(
-        painter,
-        pos2(a.left(), a.top() - 15.0),
-        "N01",
-        theme::font_mono_medium(9.2),
-        MUTED,
-        0.8,
-    );
-    theme::paint_label(
-        painter,
-        pos2(b.left(), b.top() - 15.0),
-        "N02",
-        theme::font_mono_medium(9.2),
-        MUTED,
-        0.8,
-    );
-    painter.text(
-        pos2(a.left() + 18.0, a.center().y),
-        Align2::LEFT_CENTER,
-        "Start here",
-        theme::font_medium(15.5),
-        INK,
-    );
-    painter.text(
-        pos2(b.left() + 18.0, b.center().y),
-        Align2::LEFT_CENTER,
-        "Next step",
-        theme::font_medium(15.5),
-        INK,
-    );
-
-    // Orthogonal orange arrow from the first box's handle to the second box.
-    let start = pos2(a.right(), a.center().y);
-    let end = pos2(b.left(), b.center().y);
-    let mid_x = (start.x + end.x) * 0.5;
-    let path = simplify_edge_path(vec![start, pos2(mid_x, start.y), pos2(mid_x, end.y), end]);
-    paint_edge_path(painter, &path, ACCENT, 2.0, 9.8, 4.5, false);
-
-    painter.circle(start, 7.5, ACCENT, Stroke::new(1.5, INK));
-    theme::paint_plus_icon(painter, start, 6.6, Color32::WHITE, 1.8);
-
-    // Copy
-    theme::paint_centered(
-        painter,
-        pos2(center_x, top + 178.0),
-        "START WITH A BOX.",
-        theme::font_semibold(28.0),
-        INK,
-        0.8,
-    );
-    theme::paint_centered(
-        painter,
-        pos2(center_x, top + 212.0),
-        "DOUBLE-CLICK ANYWHERE TO PLACE YOUR FIRST NODE",
-        theme::font_mono_medium(10.8),
-        INK_SOFT,
-        0.5,
-    );
-    theme::paint_centered(
-        painter,
-        pos2(center_x, top + 235.0),
-        "THEN HOVER A BOX AND DRAG THE ORANGE HANDLE TO CONNECT",
-        theme::font_mono(10.0),
-        MUTED,
-        0.3,
-    );
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::Edge;
-    use eframe::egui::{Modifiers, RawInput};
-
-    const SCREEN: Vec2 = Vec2::new(1360.0, 860.0);
-
-    struct Harness {
-        ctx: egui::Context,
-        app: TrackApp,
-        pointer: Pos2,
-        time: f64,
-        modifiers: Modifiers,
-        key_modifiers: Modifiers,
-    }
-
-    impl Harness {
-        fn new() -> Self {
-            let ctx = egui::Context::default();
-            theme::install_style(&ctx);
-            let mut harness = Self {
-                ctx,
-                app: TrackApp::default(),
-                pointer: Pos2::ZERO,
-                time: 1.0,
-                modifiers: Modifiers::default(),
-                key_modifiers: Modifiers::default(),
-            };
-            harness.idle();
-            harness.idle();
-            harness
-        }
-
-        fn canvas(&self) -> Rect {
-            self.app.last_canvas_rect.expect("canvas has been laid out")
-        }
-
-        fn idle(&mut self) {
-            self.frame(Vec::new());
-        }
-
-        fn frame(&mut self, events: Vec<Event>) {
-            self.time += 0.02;
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
-                time: Some(self.time),
-                predicted_dt: 0.02,
-                focused: true,
-                events,
-                ..Default::default()
-            };
-            let app = &mut self.app;
-            let mut output = self.ctx.run_ui(raw, |ui| app.show(ui));
-            output.textures_delta.clear();
-        }
-
-        fn pointer_moved(&mut self, pos: Pos2) {
-            self.pointer = pos;
-            self.frame(vec![Event::PointerMoved(pos)]);
-        }
-
-        fn pointer_event(&mut self, pos: Pos2, pressed: bool) -> Event {
-            self.pointer = pos;
-            Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: self.modifiers,
-            }
-        }
-
-        fn press_at(&mut self, pos: Pos2) {
-            self.pointer_moved(pos);
-            let event = self.pointer_event(pos, true);
-            self.frame(vec![event]);
-        }
-
-        fn release_at(&mut self, pos: Pos2) {
-            let event = self.pointer_event(pos, false);
-            self.frame(vec![event]);
-        }
-
-        fn click_at(&mut self, pos: Pos2) {
-            self.press_at(pos);
-            self.release_at(pos);
-        }
-
-        fn double_click_at(&mut self, pos: Pos2) {
-            self.pointer_moved(pos);
-            let press = self.pointer_event(pos, true);
-            self.frame(vec![press]);
-            let release = self.pointer_event(pos, false);
-            self.frame(vec![release]);
-            let press = self.pointer_event(pos, true);
-            self.frame(vec![press]);
-            let release = self.pointer_event(pos, false);
-            self.frame(vec![release]);
-        }
-
-        fn drag(&mut self, from: Pos2, to: Pos2) {
-            self.pointer_moved(from);
-            let event = self.pointer_event(from, true);
-            self.frame(vec![event]);
-            let steps = 6;
-            for step in 1..=steps {
-                let t = step as f32 / steps as f32;
-                let pos = from + (to - from) * t;
-                self.pointer = pos;
-                self.frame(vec![Event::PointerMoved(pos)]);
-            }
-            self.release_at(to);
-        }
-
-        fn node_center(&self, id: NodeId) -> Pos2 {
-            let canvas = self.canvas();
-            let node = self.app.diagram.node(id).expect("node exists");
-            self.app.node_screen_rect(canvas, node).center()
-        }
-
-        fn node_rect(&self, id: NodeId) -> Rect {
-            let canvas = self.canvas();
-            let node = self.app.diagram.node(id).expect("node exists");
-            self.app.node_screen_rect(canvas, node)
-        }
-
-        fn drag_edge(&mut self, from: NodeId, onto: Pos2) {
-            let port = self.node_rect(from).right_center();
-            self.pointer_moved(port);
-            let press = self.pointer_event(port, true);
-            self.frame(vec![press]);
-            let steps = 6;
-            for step in 1..=steps {
-                let t = step as f32 / steps as f32;
-                let pos = port + (onto - port) * t;
-                self.pointer = pos;
-                self.frame(vec![Event::PointerMoved(pos)]);
-            }
-            self.release_at(onto);
-        }
-
-        fn type_text(&mut self, text: &str) {
-            self.frame(vec![Event::Text(text.to_owned())]);
-        }
-
-        fn key(&mut self, key: Key) {
-            self.frame(vec![Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: self.key_modifiers,
-            }]);
-        }
-
-        fn set_modifiers(&mut self, modifiers: Modifiers) {
-            self.modifiers = modifiers;
-            self.key_modifiers = modifiers;
-            self.frame(vec![Event::ModifiersChanged(modifiers)]);
-        }
-    }
-
-    fn only_node(app: &TrackApp) -> NodeId {
-        assert_eq!(app.diagram.nodes.len(), 1);
-        app.diagram.nodes[0].id
-    }
-
-    fn selected_id(app: &TrackApp) -> NodeId {
-        assert_eq!(app.selection.len(), 1);
-        *app.selection.iter().next().unwrap()
-    }
-
-    #[test]
-    fn double_click_creates_a_box_and_typing_edits_it() {
-        let mut h = Harness::new();
-        assert!(h.app.diagram.nodes.is_empty());
-
-        h.double_click_at(pos2(500.0, 320.0));
-        let id = only_node(&h.app);
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![id]
-        );
-        assert!(h.app.diagram.node(id).unwrap().content.is_empty());
-        assert_eq!(h.node_rect(id).center().distance(pos2(500.0, 320.0)), 0.0);
-
-        h.type_text("Ship it");
-        h.idle();
-        assert_eq!(h.app.diagram.node(id).unwrap().content, "Ship it");
-
-        h.key(Key::Backspace);
-        assert_eq!(h.app.diagram.node(id).unwrap().content, "Ship i");
-
-        h.key(Key::Enter);
-        h.type_text("v2");
-        h.idle();
-        let node = h.app.diagram.node(id).unwrap();
-        assert_eq!(node.content, "Ship i\nv2");
-        assert!(node.size.y > NODE_MIN_HEIGHT);
-
-        // Delete is reserved for multi-selection; it never eats a box while typing.
-        h.key(Key::Delete);
-        assert!(h.app.diagram.has_node(id));
-        assert_eq!(h.app.diagram.node(id).unwrap().content, "Ship i\nv2");
-
-        // A second double click creates another box and selects it.
-        h.double_click_at(pos2(820.0, 480.0));
-        assert_eq!(h.app.diagram.nodes.len(), 2);
-        let second = selected_id(&h.app);
-        assert_ne!(second, id);
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![second]
-        );
-    }
-
-    #[test]
-    fn single_click_selects_and_actions_open_document_and_delete() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(420.0, 300.0));
-        let a = only_node(&h.app);
-        h.double_click_at(pos2(840.0, 420.0));
-        let b = selected_id(&h.app);
-        assert_ne!(a, b);
-
-        // Clicking A selects only A and reveals its two action buttons.
-        h.click_at(pos2(420.0, 300.0));
-        assert_eq!(h.app.selection.iter().copied().collect::<Vec<_>>(), vec![a]);
-        let buttons = h
-            .app
-            .action_buttons(h.canvas())
-            .expect("single selection has actions");
-        assert_eq!(buttons.node, a);
-        assert!(buttons.doc.center().y < h.node_rect(a).top());
-        assert!(buttons.delete.center().y < h.node_rect(a).top());
-        assert!(buttons.delete.center().x > buttons.doc.center().x);
-
-        // Pressing "open document" opens the sidebar for A.
-        let canvas_before = h.canvas();
-        h.click_at(buttons.doc.center());
-        assert_eq!(h.app.doc_node, Some(a));
-        h.idle();
-        h.idle();
-        assert!(h.canvas().right() < canvas_before.right() - 300.0);
-        assert!(!h.app.doc_focus_pending);
-
-        // The document editor receives typing; the box label stays unchanged.
-        h.type_text("Plain text notes for A");
-        h.idle();
-        assert_eq!(
-            h.app.diagram.node(a).unwrap().note,
-            "Plain text notes for A"
-        );
-        assert!(h.app.diagram.node(a).unwrap().content.is_empty());
-
-        // Close the sidebar with its X button.
-        let canvas_with_sidebar = h.canvas();
-        let panel_right = canvas_with_sidebar.right() + DOC_PANEL_WIDTH;
-        let close_center = pos2(panel_right - 40.0, TOPBAR_HEIGHT + 38.0);
-        h.click_at(close_center);
-        h.idle();
-        h.idle();
-        assert_eq!(h.app.doc_node, None);
-        assert!((h.canvas().right() - canvas_before.right()).abs() < 0.5);
-
-        // The X button above the selected box removes it and its document.
-        h.click_at(pos2(420.0, 300.0));
-        let buttons = h.app.action_buttons(h.canvas()).unwrap();
-        h.click_at(buttons.doc.center());
-        h.idle();
-        h.idle();
-        assert_eq!(h.app.doc_node, Some(a));
-        let buttons = h.app.action_buttons(h.canvas()).unwrap();
-        h.click_at(buttons.delete.center());
-        h.idle();
-        assert!(!h.app.diagram.has_node(a));
-        assert!(h.app.diagram.has_node(b));
-        assert_eq!(h.app.doc_node, None);
-        assert!(h.app.selection.is_empty());
-        assert!(h.app.action_buttons(h.canvas()).is_none());
-    }
-
-    #[test]
-    fn dragging_from_port_creates_directed_edges_only_on_valid_targets() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(330.0, 320.0));
-        let a = selected_id(&h.app);
-        h.double_click_at(pos2(760.0, 320.0));
-        let b = selected_id(&h.app);
-        assert_ne!(a, b);
-
-        // Drag from A's hover handle onto B.
-        h.drag_edge(a, h.node_center(b));
-        assert_eq!(h.app.diagram.edges, vec![Edge { from: a, to: b }]);
-
-        // Duplicate edges are rejected.
-        h.drag_edge(a, h.node_center(b));
-        assert_eq!(h.app.diagram.edges.len(), 1);
-
-        // Dropping on empty canvas creates nothing.
-        h.drag_edge(a, pos2(1000.0, 700.0));
-        assert_eq!(h.app.diagram.edges.len(), 1);
-
-        // Self connections are rejected.
-        h.drag_edge(a, h.node_center(a));
-        assert_eq!(h.app.diagram.edges.len(), 1);
-
-        // The reverse direction is allowed.
-        h.drag_edge(b, h.node_center(a));
-        assert_eq!(
-            h.app.diagram.edges,
-            vec![Edge { from: a, to: b }, Edge { from: b, to: a }]
-        );
-    }
-
-    #[test]
-    fn deleting_a_box_removes_adjacent_edges() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(320.0, 260.0));
-        let a = selected_id(&h.app);
-        h.double_click_at(pos2(720.0, 260.0));
-        let b = selected_id(&h.app);
-        h.double_click_at(pos2(720.0, 560.0));
-        let c = selected_id(&h.app);
-        assert_eq!([a, b, c].into_iter().collect::<BTreeSet<_>>().len(), 3);
-
-        h.drag_edge(a, h.node_center(b));
-        h.drag_edge(a, h.node_center(c));
-        h.drag_edge(b, h.node_center(c));
-        assert_eq!(h.app.diagram.edges.len(), 3);
-
-        h.click_at(pos2(320.0, 260.0));
-        let buttons = h.app.action_buttons(h.canvas()).unwrap();
-        h.click_at(buttons.delete.center());
-        assert_eq!(h.app.diagram.nodes.len(), 2);
-        assert_eq!(h.app.diagram.edges, vec![Edge { from: b, to: c }]);
-        assert!(!h.app.diagram.has_node(a));
-    }
-
-    #[test]
-    fn marquee_selects_multiple_drag_moves_group_and_delete_removes_them() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(320.0, 280.0));
-        let a = selected_id(&h.app);
-        h.double_click_at(pos2(620.0, 320.0));
-        let b = selected_id(&h.app);
-        h.double_click_at(pos2(960.0, 650.0));
-        let c = selected_id(&h.app);
-        assert_eq!([a, b, c].into_iter().collect::<BTreeSet<_>>().len(), 3);
-        let c_pos = h.app.diagram.node(c).unwrap().pos;
-
-        // Clear selection, then rubber-band across A and B only.
-        h.click_at(pos2(100.0, 700.0));
-        assert!(h.app.selection.is_empty());
-        h.drag(pos2(160.0, 150.0), pos2(800.0, 450.0));
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![a, b]
-        );
-        // Multiple selection never shows the single-box action buttons.
-        assert!(h.app.action_buttons(h.canvas()).is_none());
-
-        // Dragging one highlighted box moves every highlighted box.
-        let a_start = h.app.diagram.node(a).unwrap().pos;
-        let b_start = h.app.diagram.node(b).unwrap().pos;
-        let from = h.node_center(a);
-        let to = from + vec2(110.0, 85.0);
-        h.drag(from, to);
-        let a_now = h.app.diagram.node(a).unwrap().pos;
-        let b_now = h.app.diagram.node(b).unwrap().pos;
-        assert!((a_now - a_start - vec2(110.0, 85.0)).length() < 0.01);
-        assert!((b_now - b_start - vec2(110.0, 85.0)).length() < 0.01);
-        assert_eq!(h.app.diagram.node(c).unwrap().pos, c_pos);
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![a, b]
-        );
-
-        // A click without movement on one member collapses to a single selection.
-        let a_center = h.node_center(a);
-        h.click_at(a_center);
-        assert_eq!(h.app.selection.iter().copied().collect::<Vec<_>>(), vec![a]);
-        assert!(h.app.action_buttons(h.canvas()).is_some());
-
-        // Select the pair again and press Delete.
-        let c_center = h.node_center(c);
-        h.click_at(pos2(100.0, 700.0));
-        h.drag(pos2(170.0, 160.0), pos2(870.0, 520.0));
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![a, b]
-        );
-        h.key(Key::Delete);
-        h.idle();
-        assert_eq!(h.app.diagram.nodes.len(), 1);
-        assert!(h.app.diagram.has_node(c));
-        assert!(h.app.selection.is_empty());
-        assert!(h.app.diagram.edges.is_empty());
-        let _ = c_center;
-    }
-
-    #[test]
-    fn shift_rubber_band_adds_to_the_current_selection() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(320.0, 280.0));
-        let a = selected_id(&h.app);
-        h.double_click_at(pos2(620.0, 320.0));
-        let b = selected_id(&h.app);
-        h.double_click_at(pos2(960.0, 650.0));
-        let c = selected_id(&h.app);
-
-        h.click_at(h.node_center(a));
-        assert_eq!(h.app.selection.iter().copied().collect::<Vec<_>>(), vec![a]);
-
-        h.set_modifiers(Modifiers::SHIFT);
-        h.drag(pos2(500.0, 150.0), pos2(820.0, 450.0));
-        h.set_modifiers(Modifiers::NONE);
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![a, b]
-        );
-        assert!(!h.app.selection.contains(&c));
-    }
-
-    #[test]
-    fn clicking_empty_canvas_clears_selection_and_escape_cancels_edge_drag() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(420.0, 320.0));
-        let a = only_node(&h.app);
-        assert_eq!(h.app.selection.len(), 1);
-
-        h.click_at(pos2(900.0, 650.0));
-        assert!(h.app.selection.is_empty());
-
-        h.click_at(pos2(420.0, 320.0));
-        let port = h.node_rect(a).right_center();
-        h.pointer_moved(port);
-        let press = h.pointer_event(port, true);
-        h.frame(vec![press]);
-        let mid = port + vec2(160.0, 40.0);
-        h.pointer = mid;
-        h.frame(vec![Event::PointerMoved(mid)]);
-        assert!(matches!(
-            h.app.interaction,
-            Interaction::DraggingEdge { .. }
-        ));
-        h.key(Key::Escape);
-        assert!(h.app.interaction.is_none());
-        h.release_at(mid);
-        assert!(h.app.diagram.edges.is_empty());
-
-        // Escape also clears a normal selection.
-        h.click_at(pos2(420.0, 320.0));
-        assert_eq!(h.app.selection.len(), 1);
-        h.key(Key::Escape);
-        assert!(h.app.selection.is_empty());
-    }
-
-    #[test]
-    fn new_box_near_top_leaves_room_for_action_buttons() {
-        let mut h = Harness::new();
-        let canvas = h.canvas();
-        h.double_click_at(pos2(500.0, canvas.top() + 8.0));
-        let id = only_node(&h.app);
-        let rect = h.node_rect(id);
-        assert!(rect.top() >= canvas.top() + 56.0 - 0.01);
-        let buttons = h.app.action_buttons(canvas).unwrap();
-        assert!(buttons.doc.bottom() < rect.top());
-        assert!(buttons.delete.bottom() < rect.top());
-        assert!(canvas.contains(buttons.doc.center()));
-        assert!(canvas.contains(buttons.delete.center()));
-    }
-
-    #[test]
-    fn dragging_a_box_to_the_top_keeps_room_for_its_buttons() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(500.0, 420.0));
-        let id = only_node(&h.app);
-        let canvas = h.canvas();
-        let from = h.node_center(id);
-        h.drag(from, pos2(from.x, canvas.top() + 2.0));
-        let rect = h.node_rect(id);
-        assert!(rect.top() >= canvas.top() + NODE_TOP_CLEARANCE - 0.01);
-        let buttons = h.app.action_buttons(canvas).unwrap();
-        assert!(buttons.doc.bottom() < rect.top());
-        assert!(buttons.delete.bottom() < rect.top());
-    }
-
-    #[test]
-    fn clicking_the_canvas_returns_typing_from_document_to_the_box() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(420.0, 320.0));
-        let id = only_node(&h.app);
-        h.type_text("Box");
-        h.idle();
-        assert_eq!(h.app.diagram.node(id).unwrap().content, "Box");
-
-        let buttons = h.app.action_buttons(h.canvas()).unwrap();
-        h.click_at(buttons.doc.center());
-        h.idle();
-        h.idle();
-        h.type_text("Doc");
-        h.idle();
-        assert_eq!(h.app.diagram.node(id).unwrap().note, "Doc");
-
-        // Clicking the highlighted box takes keyboard focus back to its label.
-        let center = h.node_center(id);
-        h.click_at(center);
-        h.type_text("!");
-        h.idle();
-        assert_eq!(h.app.diagram.node(id).unwrap().content, "Box!");
-        assert_eq!(h.app.diagram.node(id).unwrap().note, "Doc");
-    }
-
-    #[test]
-    fn clicking_empty_space_inside_a_box_starts_selection_not_marquee() {
-        let mut h = Harness::new();
-        h.double_click_at(pos2(500.0, 320.0));
-        let id = only_node(&h.app);
-        h.type_text("Hello");
-        h.idle();
-        let pos = h.app.diagram.node(id).unwrap().pos;
-
-        // Pressing and wiggling less than the drag threshold keeps the box put.
-        let center = h.node_center(id);
-        h.click_at(center);
-        assert_eq!(h.app.diagram.node(id).unwrap().pos, pos);
-        assert_eq!(
-            h.app.selection.iter().copied().collect::<Vec<_>>(),
-            vec![id]
-        );
-    }
-}
+mod tests;

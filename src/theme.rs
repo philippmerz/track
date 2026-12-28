@@ -2,37 +2,27 @@ use std::sync::Arc;
 
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2,
-    Rect, Stroke, StrokeKind, TextFormat, TextStyle, Theme, Visuals, vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter,
+    Pos2, Rect, Stroke, StrokeKind, TextFormat, TextStyle, Theme, Visuals, vec2,
 };
 
 // ---------------------------------------------------------------------------
-// Palette: flat, high-contrast, black / paper / signal orange
+// Palette — true-black dark mode.
+// Orange is the only hue and is reserved for selection / connector accents.
 // ---------------------------------------------------------------------------
 
-pub const CANVAS_BG: Color32 = Color32::from_rgb(0xEF, 0xEF, 0xEA);
-pub const TOPBAR_BG: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0A);
-pub const TOPBAR_LINE: Color32 = Color32::from_rgb(0x35, 0x35, 0x31);
-pub const TOPBAR_MUTED: Color32 = Color32::from_rgb(0xA3, 0xA3, 0x9B);
-pub const TOPBAR_KEY_BG: Color32 = Color32::from_rgb(0x18, 0x18, 0x16);
-
-pub const PANEL_BG: Color32 = Color32::WHITE;
-pub const SURFACE: Color32 = Color32::WHITE;
-pub const INK: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0A);
-pub const INK_SOFT: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x29);
-pub const MUTED: Color32 = Color32::from_rgb(0x61, 0x61, 0x5A);
-pub const FAINT: Color32 = Color32::from_rgb(0x97, 0x97, 0x8F);
-pub const GRID_MINOR: Color32 = Color32::from_rgb(0xD0, 0xD0, 0xC8);
-pub const GRID_MAJOR: Color32 = Color32::from_rgb(0xAD, 0xAD, 0xA3);
-pub const BORDER: Color32 = Color32::from_rgb(0xC4, 0xC4, 0xBC);
-
+pub const BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+pub const WHITE: Color32 = Color32::WHITE;
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xC8, 0xC8, 0xC8);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0x94, 0x94);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x70, 0x70, 0x70);
+pub const LINE: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+pub const GRID_MINOR: Color32 = Color32::from_rgb(0x29, 0x29, 0x29);
+pub const GRID_MAJOR: Color32 = Color32::from_rgb(0x48, 0x48, 0x48);
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x00);
-pub const ACCENT_TINT: Color32 = Color32::from_rgb(0xFF, 0xEE, 0xE5);
-pub const EDGE: Color32 = INK;
-pub const EDGE_ACTIVE: Color32 = ACCENT;
 
 // ---------------------------------------------------------------------------
-// Fonts: Inter for labels, JetBrains Mono for technical UI chrome
+// Typography — Inter for content, JetBrains Mono for technical chrome.
 // ---------------------------------------------------------------------------
 
 const INTER_REGULAR: &str = "track_inter_regular";
@@ -73,7 +63,13 @@ pub fn font_mono_bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(Arc::from(FAMILY_MONO_BOLD)))
 }
 
-pub fn install_style(ctx: &egui::Context) {
+/// Install embedded fonts and the app-wide dark visual style.
+pub fn install(ctx: &egui::Context) {
+    install_fonts(ctx);
+    install_visual_style(ctx);
+}
+
+fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     let embedded: [(&str, &'static [u8]); 6] = [
@@ -130,37 +126,37 @@ pub fn install_style(ctx: &egui::Context) {
             .insert(FontFamily::Name(Arc::from(family)), chain);
     }
 
-    let proportional = fonts
+    fonts
         .families
         .get_mut(&FontFamily::Proportional)
-        .expect("default proportional font family");
-    proportional.insert(0, INTER_REGULAR.to_owned());
-
-    let monospace = fonts
+        .expect("default proportional font family")
+        .insert(0, INTER_REGULAR.to_owned());
+    fonts
         .families
         .get_mut(&FontFamily::Monospace)
-        .expect("default monospace font family");
-    monospace.insert(0, MONO_REGULAR.to_owned());
+        .expect("default monospace font family")
+        .insert(0, MONO_REGULAR.to_owned());
 
     ctx.set_fonts(fonts);
+}
 
-    ctx.set_theme(Theme::Light);
-    ctx.all_styles_mut(|style| {
-        style.visuals = Visuals::light();
-    });
+fn install_visual_style(ctx: &egui::Context) {
+    // Always use the dark theme, independent of the OS appearance.
+    ctx.set_theme(Theme::Dark);
+    ctx.all_styles_mut(|style| style.visuals = Visuals::dark());
 
     let mut style = (*ctx.global_style()).clone();
-    style.visuals = Visuals::light();
-    style.visuals.panel_fill = CANVAS_BG;
-    style.visuals.window_fill = PANEL_BG;
-    style.visuals.extreme_bg_color = SURFACE;
-    style.visuals.faint_bg_color = CANVAS_BG;
+    style.visuals = Visuals::dark();
+    style.visuals.panel_fill = BLACK;
+    style.visuals.window_fill = BLACK;
+    style.visuals.extreme_bg_color = BLACK;
+    style.visuals.faint_bg_color = BLACK;
     style.visuals.override_text_color = None;
-    style.visuals.window_stroke = Stroke::new(1.0, INK);
+    style.visuals.window_stroke = Stroke::new(1.0, LINE);
     style.visuals.window_corner_radius = CornerRadius::ZERO;
     style.visuals.menu_corner_radius = CornerRadius::ZERO;
-    style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x00, 76);
-    style.visuals.selection.stroke = Stroke::new(1.0, INK);
+    style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x00, 96);
+    style.visuals.selection.stroke = Stroke::new(1.0, WHITE);
     style.visuals.text_cursor = egui::style::TextCursorStyle {
         stroke: Stroke::new(2.0, ACCENT),
         preview: false,
@@ -168,9 +164,12 @@ pub fn install_style(ctx: &egui::Context) {
         on_duration: 0.62,
         off_duration: 0.45,
     };
-    style.visuals.widgets.inactive.bg_fill = INK_SOFT;
-    style.visuals.widgets.hovered.bg_fill = INK;
+    // Widget fills are only visible in scrollbars and standard egui widgets.
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x55, 0x55, 0x55);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x88, 0x88, 0x88);
     style.visuals.widgets.active.bg_fill = ACCENT;
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+
     style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.scroll.bar_width = 4.0;
     style.spacing.scroll.floating = true;
@@ -187,7 +186,7 @@ pub fn install_style(ctx: &egui::Context) {
 }
 
 // ---------------------------------------------------------------------------
-// Text helpers
+// Text layout and painting
 // ---------------------------------------------------------------------------
 
 /// Build a text layout job. `max_rows == 0` means unlimited rows.
@@ -219,18 +218,22 @@ pub fn text_job(
 }
 
 pub fn measure_text(ctx: &egui::Context, text: &str, font_id: FontId, letter_spacing: f32) -> f32 {
-    let job = text_job(
-        text,
-        font_id,
-        Color32::WHITE,
-        f32::INFINITY,
-        None,
-        letter_spacing,
-        0,
-    );
+    let job = text_job(text, font_id, WHITE, f32::INFINITY, None, letter_spacing, 0);
     ctx.fonts_mut(|fonts| fonts.layout_job(job)).size().x
 }
 
+fn single_line_galley(
+    painter: &Painter,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    letter_spacing: f32,
+) -> Arc<Galley> {
+    let job = text_job(text, font_id, color, f32::INFINITY, None, letter_spacing, 0);
+    painter.layout_job(job)
+}
+
+/// Paint single-line text with its top-left corner at `pos`.
 pub fn paint_label(
     painter: &Painter,
     pos: Pos2,
@@ -239,20 +242,13 @@ pub fn paint_label(
     color: Color32,
     letter_spacing: f32,
 ) -> Rect {
-    let galley = painter.layout_job(text_job(
-        text,
-        font_id,
-        color,
-        f32::INFINITY,
-        None,
-        letter_spacing,
-        0,
-    ));
+    let galley = single_line_galley(painter, text, font_id, color, letter_spacing);
     let rect = Rect::from_min_size(pos, galley.size());
     painter.galley(pos, galley, color);
     rect
 }
 
+/// Paint single-line text left-aligned and vertically centred on `center_y`.
 pub fn paint_left_center(
     painter: &Painter,
     left_x: f32,
@@ -262,21 +258,14 @@ pub fn paint_left_center(
     color: Color32,
     letter_spacing: f32,
 ) -> Rect {
-    let galley = painter.layout_job(text_job(
-        text,
-        font_id,
-        color,
-        f32::INFINITY,
-        None,
-        letter_spacing,
-        0,
-    ));
+    let galley = single_line_galley(painter, text, font_id, color, letter_spacing);
     let pos = Pos2::new(left_x, center_y - galley.size().y * 0.5);
     let rect = Rect::from_min_size(pos, galley.size());
     painter.galley(pos, galley, color);
     rect
 }
 
+/// Paint single-line text centred on `center`.
 pub fn paint_centered(
     painter: &Painter,
     center: Pos2,
@@ -285,15 +274,7 @@ pub fn paint_centered(
     color: Color32,
     letter_spacing: f32,
 ) -> Rect {
-    let galley = painter.layout_job(text_job(
-        text,
-        font_id,
-        color,
-        f32::INFINITY,
-        None,
-        letter_spacing,
-        0,
-    ));
+    let galley = single_line_galley(painter, text, font_id, color, letter_spacing);
     let pos = center - galley.size() * 0.5;
     let rect = Rect::from_min_size(pos, galley.size());
     painter.galley(pos, galley, color);
@@ -308,65 +289,64 @@ pub fn paint_logo(painter: &Painter, rect: Rect) {
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(1.5, Color32::WHITE),
+        Stroke::new(1.5, WHITE),
         StrokeKind::Inside,
     );
 
-    let o = rect.min;
-    let a = o + vec2(10.0, 10.5);
-    let corner_one = o + vec2(22.0, 10.5);
-    let corner_two = o + vec2(22.0, 23.0);
-    let b = o + vec2(26.0, 23.0);
+    let origin = rect.min;
+    let input = origin + vec2(10.0, 10.5);
+    let bend_one = origin + vec2(22.0, 10.5);
+    let bend_two = origin + vec2(22.0, 23.0);
+    let output = origin + vec2(26.0, 23.0);
 
     painter.add(egui::Shape::line(
-        vec![a, corner_one, corner_two, b],
-        Stroke::new(1.5, Color32::WHITE),
+        vec![input, bend_one, bend_two, output],
+        Stroke::new(1.5, WHITE),
     ));
     painter.rect_filled(
-        Rect::from_center_size(a, vec2(7.0, 7.0)),
+        Rect::from_center_size(input, vec2(7.0, 7.0)),
         CornerRadius::ZERO,
         ACCENT,
     );
     painter.rect_filled(
-        Rect::from_center_size(b, vec2(7.0, 7.0)),
+        Rect::from_center_size(output, vec2(7.0, 7.0)),
         CornerRadius::ZERO,
-        Color32::WHITE,
+        WHITE,
     );
 }
 
 pub fn paint_doc_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let w = size * 0.72;
-    let h = size;
-    let rect = Rect::from_center_size(center + vec2(-0.2, 0.0), vec2(w, h));
-    let stroke_w = (size * 0.135).clamp(1.3, 1.9);
+    let width = size * 0.72;
+    let height = size;
+    let rect = Rect::from_center_size(center + vec2(-0.2, 0.0), vec2(width, height));
+    let stroke_width = (size * 0.135).clamp(1.3, 1.9);
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(stroke_w, color),
+        Stroke::new(stroke_width, color),
         StrokeKind::Middle,
     );
 
-    let left = rect.left() + w * 0.27;
-    let full_right = rect.right() - w * 0.27;
-    let line_w = (stroke_w * 0.86).max(1.0);
-    for (i, frac) in [0.36_f32, 0.54, 0.72].into_iter().enumerate() {
-        let y = rect.top() + h * frac;
-        let right = if i == 2 {
+    let left = rect.left() + width * 0.27;
+    let full_right = rect.right() - width * 0.27;
+    let line_width = (stroke_width * 0.86).max(1.0);
+    for (index, fraction) in [0.36_f32, 0.54, 0.72].into_iter().enumerate() {
+        let y = rect.top() + height * fraction;
+        let right = if index == 2 {
             left + (full_right - left) * 0.58
         } else {
             full_right
         };
         painter.line_segment(
             [Pos2::new(left, y), Pos2::new(right, y)],
-            Stroke::new(line_w, color),
+            Stroke::new(line_width, color),
         );
     }
 }
 
 pub fn paint_x_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let half = size * 0.5;
-    let stroke_w = (size * 0.18).clamp(1.55, 2.15);
-    let stroke = Stroke::new(stroke_w, color);
+    let stroke = Stroke::new((size * 0.18).clamp(1.55, 2.15), color);
     painter.line_segment(
         [center + vec2(-half, -half), center + vec2(half, half)],
         stroke,
@@ -388,4 +368,16 @@ pub fn paint_plus_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
         [center + vec2(0.0, -half), center + vec2(0.0, half)],
         stroke,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_is_true_black_with_white_foreground() {
+        assert_eq!(BLACK, Color32::from_rgb(0, 0, 0));
+        assert_eq!(WHITE, Color32::WHITE);
+        assert_eq!(ACCENT, Color32::from_rgb(0xFF, 0x4D, 0x00));
+    }
 }

@@ -1,4 +1,5 @@
 mod app;
+mod canvas;
 mod model;
 mod theme;
 
@@ -24,21 +25,23 @@ fn main() -> eframe::Result {
     )
 }
 
+type Rgb = (u8, u8, u8);
+
 /// A flat wireframe app icon drawn programmatically: a black tile with a white
 /// inner frame and an orthogonal connector running from an orange node to a
 /// white node.
 fn app_icon() -> egui::IconData {
     const SIZE: u32 = 64;
-    let mut rgba = vec![[0u8; 4]; (SIZE * SIZE) as usize];
+    let mut pixels = vec![[0u8; 4]; (SIZE * SIZE) as usize];
 
-    let ink = (0x0B_u8, 0x0B_u8, 0x0A_u8);
-    let white = (0xFF_u8, 0xFF_u8, 0xFF_u8);
-    let accent = (0xFF_u8, 0x4D_u8, 0x00_u8);
+    let black: Rgb = (0x00, 0x00, 0x00);
+    let white: Rgb = (0xFF, 0xFF, 0xFF);
+    let accent: Rgb = (0xFF, 0x4D, 0x00);
 
-    let a = (21.0_f32, 22.0_f32);
-    let c1 = (37.0_f32, 22.0_f32);
-    let c2 = (37.0_f32, 40.0_f32);
-    let b = (44.0_f32, 40.0_f32);
+    let start = (21.0_f32, 22.0_f32);
+    let bend_one = (37.0_f32, 22.0_f32);
+    let bend_two = (37.0_f32, 40.0_f32);
+    let end = (44.0_f32, 40.0_f32);
 
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -51,24 +54,21 @@ fn app_icon() -> egui::IconData {
                 continue;
             }
 
-            let mut color = ink;
+            let mut color = black;
 
-            let wire = segment_alpha((px, py), a, c1, 1.4)
-                .max(segment_alpha((px, py), c1, c2, 1.4))
-                .max(segment_alpha((px, py), c2, b, 1.4));
+            let wire = segment_alpha((px, py), start, bend_one, 1.4)
+                .max(segment_alpha((px, py), bend_one, bend_two, 1.4))
+                .max(segment_alpha((px, py), bend_two, end, 1.4));
             color = blend(color, white, wire);
 
             let frame_sdf = rounded_rect_sdf(px, py, 32.0, 32.0, 24.0, 4.0);
             let frame = smooth_alpha(1.1 - frame_sdf.abs(), 1.0);
             color = blend(color, white, frame);
 
-            let node_a = square_alpha(px, py, a.0, a.1, 4.8);
-            color = blend(color, accent, node_a);
-            let node_b = square_alpha(px, py, b.0, b.1, 4.8);
-            color = blend(color, white, node_b);
+            color = blend(color, accent, square_alpha(px, py, start.0, start.1, 4.8));
+            color = blend(color, white, square_alpha(px, py, end.0, end.1, 4.8));
 
-            let idx = (y * SIZE + x) as usize;
-            rgba[idx] = [
+            pixels[(y * SIZE + x) as usize] = [
                 color.0,
                 color.1,
                 color.2,
@@ -78,7 +78,7 @@ fn app_icon() -> egui::IconData {
     }
 
     egui::IconData {
-        rgba: rgba.into_iter().flatten().collect(),
+        rgba: pixels.into_iter().flatten().collect(),
         width: SIZE,
         height: SIZE,
     }
@@ -106,13 +106,12 @@ fn segment_alpha(point: (f32, f32), a: (f32, f32), b: (f32, f32), half_width: f3
     let apy = point.1 - a.1;
     let len_sq = abx * abx + aby * aby;
     let t = ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0);
-    let cx = a.0 + abx * t;
-    let cy = a.1 + aby * t;
-    let dist = ((point.0 - cx).powi(2) + (point.1 - cy).powi(2)).sqrt();
-    smooth_alpha(half_width - dist, 1.0)
+    let closest = (a.0 + abx * t, a.1 + aby * t);
+    let distance = ((point.0 - closest.0).powi(2) + (point.1 - closest.1).powi(2)).sqrt();
+    smooth_alpha(half_width - distance, 1.0)
 }
 
-fn blend(base: (u8, u8, u8), top: (u8, u8, u8), alpha: f32) -> (u8, u8, u8) {
+fn blend(base: Rgb, top: Rgb, alpha: f32) -> Rgb {
     if alpha <= 0.0 {
         return base;
     }

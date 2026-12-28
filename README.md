@@ -2,7 +2,7 @@
 
 A small native diagramming app written in Rust with [`eframe`](https://github.com/emilk/egui/tree/main/crates/eframe) / `egui`.
 
-Track is a flat, high-contrast wireframe canvas for thinking in boxes and arrows. The interface is stripped back to black, paper white, drafting-grid crosses and a single signal-orange accent, with monospaced technical chrome and orthogonal connectors. Each box has an editable label and an optional plain-text document attached to it.
+Track is a flat, high-contrast wireframe canvas in a consistent dark mode. Everything sits on true black (`#000000`): white wireframe lines, labels and controls, grey drafting-grid markers, and monospaced technical chrome. Signal orange is reserved for the places that genuinely need an accent — selection, connector handles, the active document button, and drag previews. Each box has an editable label and an optional plain-text document attached to it.
 
 ## Run
 
@@ -52,14 +52,16 @@ cargo clippy --all-targets  # lints
 cargo fmt --all             # formatting
 ```
 
-The tests drive the real UI code with synthetic pointer and keyboard input, covering double-click creation, typing, edge dragging, document editing, action buttons, rubber-band selection, group dragging and deletion.
+The tests combine model/geometry unit tests with headless UI tests that drive the real app through synthetic pointer and keyboard input, covering double-click creation, typing, edge dragging, document editing, action buttons, rubber-band selection, group dragging and deletion.
 
 ### Project layout
 
 - `src/main.rs` — native window setup and the programmatically drawn app icon.
 - `src/model.rs` — the diagram model (`Node`, `Edge`, `Diagram`) and model tests.
-- `src/theme.rs` — palette, typography, embedded fonts and small wireframe icons.
-- `src/app.rs` — canvas rendering, orthogonal edge routing, pointer/keyboard interaction state machine, sidebar, and UI tests.
+- `src/theme.rs` — palette, typography, embedded fonts, egui style setup and small wireframe icons.
+- `src/canvas.rs` — pure canvas rendering and geometry: node text layout, orthogonal edge routing, drafting grid and empty state.
+- `src/app.rs` — application state, input snapshot, pointer/keyboard handling, the interaction state machine, top bar, sidebar and canvas painting.
+- `src/app/tests.rs` — headless UI interaction tests for `TrackApp`.
 - `assets/fonts/` — Inter and JetBrains Mono static fonts (SIL Open Font License; see `Inter-LICENSE.txt` and `JetBrainsMono-OFL.txt`).
 
 The board is kept in memory for the running session.
