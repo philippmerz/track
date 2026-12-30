@@ -60,7 +60,10 @@ The tests combine model/geometry unit tests with headless UI tests that drive th
 - `src/model.rs` — the diagram model (`Node`, `Edge`, `Diagram`) and model tests.
 - `src/theme.rs` — palette, typography, embedded fonts, egui style setup and small wireframe icons.
 - `src/canvas.rs` — pure canvas rendering and geometry: node text layout, orthogonal edge routing, drafting grid and empty state.
-- `src/app.rs` — application state, input snapshot, pointer/keyboard handling, the interaction state machine, top bar, sidebar and canvas painting.
+- `src/app.rs` — `TrackApp` state, frame orchestration, geometry and hit-testing.
+- `src/app/chrome.rs` — top bar and document sidebar.
+- `src/app/interaction.rs` — pointer and keyboard handling, including the interaction state transitions.
+- `src/app/render.rs` — canvas paint pipeline, hover resolution and cursor state.
 - `src/app/tests.rs` — headless UI interaction tests for `TrackApp`.
 - `assets/fonts/` — Inter and JetBrains Mono static fonts (SIL Open Font License; see `Inter-LICENSE.txt` and `JetBrainsMono-OFL.txt`).
 

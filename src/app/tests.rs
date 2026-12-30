@@ -1,6 +1,6 @@
 use super::*;
-use crate::model::Edge;
-use eframe::egui::{Modifiers, RawInput};
+use crate::model::{Edge, NODE_MIN_HEIGHT};
+use eframe::egui::{Event, Modifiers, RawInput};
 
 const SCREEN: Vec2 = Vec2::new(1360.0, 860.0);
 
